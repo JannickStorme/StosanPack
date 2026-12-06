@@ -5,6 +5,17 @@
 
 #define IT_SIZE                 0x60
 
+// Result of PEImage::ParseFile
+enum ParseResult
+{
+	PARSE_OK = 0,
+	PARSE_CANNOT_OPEN,		// CreateFile failed: GetLastError() tells why
+	PARSE_CANNOT_READ,		// empty file, or it could not be mapped
+	PARSE_NOT_PE,			// no MZ / PE signature, or too small for the headers
+	PARSE_NOT_X64,			// a PE, but not PE32+ (32-bit)
+	PARSE_DAMAGED,			// headers point past the end of the file
+};
+
 struct IMPORT_RVA_INFO
 {
 	DWORD DllNameRVA;

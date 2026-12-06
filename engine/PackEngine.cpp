@@ -39,6 +39,60 @@ static std::wstring FullPath(const std::wstring& path)
 	return full;
 }
 
+// Win32 file functions stop at MAX_PATH (260 characters) unless the path starts with \\?\ , which only works
+// on an absolute path. Short paths stay as they are, so messages show what the user typed.
+static std::wstring LongPathSafe(const std::wstring& path)
+{
+	std::wstring full = FullPath(path);
+	if(full.size() < MAX_PATH - 12)						// margin: CreateFile needs room for an 8.3 name
+		return path;
+	if(full.compare(0, 4, L"\\\\?\\") == 0)				// already \\?\...
+		return full;
+	if(full.compare(0, 2, L"\\\\") == 0)				// network path \\server\share -> \\?\UNC\server\share
+		return L"\\\\?\\UNC\\" + full.substr(2);
+	return L"\\\\?\\" + full;
+}
+
+// The path as the user would write it: without the \\?\ prefix
+static std::wstring ShownPath(LPCWSTR path)
+{
+	std::wstring p = path;
+	if(p.compare(0, 8, L"\\\\?\\UNC\\") == 0)
+		return L"\\\\" + p.substr(8);
+	if(p.compare(0, 4, L"\\\\?\\") == 0)
+		return p.substr(4);
+	return p;
+}
+
+// Explains why ParseFile refused the input
+static void PrintParseError(DWORD dwParseStatus, DWORD dwLastError, LPCWSTR lpFile)
+{
+	std::wstring name = ShownPath(lpFile);
+	switch(dwParseStatus)
+	{
+	case PARSE_CANNOT_OPEN:
+		{
+			wchar_t reason[256] = L"";
+			FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, dwLastError, 0,
+				reason, _countof(reason), NULL);
+			wprintf(L"Error: cannot open %s: %s", name.c_str(), reason[0] ? reason : L"unknown error\n");
+		}
+		break;
+	case PARSE_CANNOT_READ:
+		wprintf(L"Error: cannot read %s (empty file?).\n", name.c_str());
+		break;
+	case PARSE_NOT_PE:
+		wprintf(L"Error: %s is not a Windows executable or DLL.\n", name.c_str());
+		break;
+	case PARSE_NOT_X64:
+		wprintf(L"Error: %s is a 32-bit executable; only x64 (64-bit) files are supported.\n", name.c_str());
+		break;
+	default:
+		wprintf(L"Error: %s is damaged: its headers point past the end of the file.\n", name.c_str());
+		break;
+	}
+}
+
 // True when this process is alone on its console, i.e. it was started from Explorer (a file dropped on the
 // exe) instead of from a command prompt. Then the window would close before the output can be read.
 static bool OwnsConsole()
@@ -108,6 +162,8 @@ static int Run(int argc, wchar_t* argv[])
 		return EXIT_USAGE;
 	}
 
+	source = LongPathSafe(source);
+	destination = LongPathSafe(destination);
 	return ProtectFile(&source[0], &destination[0], dwOptions) == 0 ? EXIT_OK : EXIT_FAILED;
 }
 
@@ -137,14 +193,13 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 	try
 	{	
 		pImg = new PEImage();
-		wprintf(L"Parsing PE File: ");
-		wprintf(lpFile);
-		wprintf(L"\n");
+		// Never pass a file name as the format string itself: a '%' in the name would crash wprintf
+		wprintf(L"Parsing PE File: %s\n", ShownPath(lpFile).c_str());
 
 		dwParseStatus = pImg->ParseFile(lpFile);
-		if(dwParseStatus != 0)
+		if(dwParseStatus != PARSE_OK)
 		{
-			wprintf(L"Invalid PE file.\n");
+			PrintParseError(dwParseStatus, GetLastError(), lpFile);
 			delete pImg;
 			return 1;
 		}
@@ -324,10 +379,10 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 
 		wprintf(L"Saving file...\n");
 		if( pImg->SaveFile(lpOutFile) !=0 )
-			wprintf(L"Error: Failure in creating destination file.\n");
+			wprintf(L"Error: cannot write %s.\n", ShownPath(lpOutFile).c_str());
 		else
 		{
-			wprintf(L"File successfully compressed: %s\n", lpOutFile);
+			wprintf(L"File successfully compressed: %s\n", ShownPath(lpOutFile).c_str());
 			result = 0;
 		}
 	}

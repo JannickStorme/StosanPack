@@ -87,42 +87,53 @@ DWORD PEImage::ParseFile(LPWSTR fileName)
 	HANDLE hMap = NULL;
 	PBYTE lpFile = NULL;
 	PBYTE lpFileRoot = NULL;
-	DWORD dwError = 0;
+	DWORD dwError = PARSE_CANNOT_OPEN;
 	int counter = 0;
 	__try
 	{
-		dwError++;
 		hFile = CreateFile(fileName, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 		if(hFile == INVALID_HANDLE_VALUE)
 			__leave;
 
-		dwError++;
+		// Every read below is checked against the file size, so a damaged file cannot make us read past its end
+		dwError = PARSE_CANNOT_READ;
+		LARGE_INTEGER liFileSize;
+		if(!GetFileSizeEx(hFile, &liFileSize) || liFileSize.QuadPart == 0)
+			__leave;
+		size_t fileSize = (size_t)liFileSize.QuadPart;
+
 		hMap = CreateFileMapping(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
 		if(hMap == NULL)
 			__leave;
 
-		dwError++;
 		lpFileRoot = (PBYTE)MapViewOfFile(hMap, FILE_MAP_READ, 0,0,0);
 		if(lpFileRoot== NULL)
 			__leave;
 		lpFile = lpFileRoot;
 
-		dwError++;
+		dwError = PARSE_NOT_PE;
+		if(fileSize < sizeof(DosHeader))
+			__leave;
 		memcpy(&DosHeader, lpFile, sizeof(DosHeader));
 		if(DosHeader.e_magic != 'ZM')
 			__leave;
 
-		dwError++;
+		if(DosHeader.e_lfanew < 0 || (size_t)DosHeader.e_lfanew + sizeof(NtHeader) > fileSize)
+			__leave;
 		lpFile+= DosHeader.e_lfanew;
 		memcpy(&NtHeader, lpFile, sizeof(NtHeader));
 		if(NtHeader.Signature != 'EP')
 			__leave;
 
-		dwError++;
+		dwError = PARSE_NOT_X64;
 		if(NtHeader.OptionalHeader.Magic != 0x20B) // PEPlus signature
 			__leave;
 
-		dwError++;
+		dwError = PARSE_DAMAGED;
+		size_t sectionTableOffset = DosHeader.e_lfanew + sizeof(NtHeader.Signature) + sizeof(IMAGE_FILE_HEADER) + NtHeader.FileHeader.SizeOfOptionalHeader;
+		if(sectionTableOffset + sizeof(IMAGE_SECTION_HEADER) * NtHeader.FileHeader.NumberOfSections > fileSize)
+			__leave;
+
 		m_lpSectionTable = new IMAGE_SECTION_HEADER[NtHeader.FileHeader.NumberOfSections];
 		m_lpSections = new PBYTE[NtHeader.FileHeader.NumberOfSections];
 		for(counter = 0; counter < NtHeader.FileHeader.NumberOfSections; counter++)
@@ -146,8 +157,14 @@ DWORD PEImage::ParseFile(LPWSTR fileName)
 			h->Misc.VirtualSize = SectionAlign(h->Misc.VirtualSize);
 
 			// Copy the entire section 
-			PBYTE buf = new BYTE[h->SizeOfRawData];
-			memcpy(buf, lpFileRoot+h->PointerToRawData, h->SizeOfRawData);
+			// Copy the entire section. The aligned size can run past the end of the file (truncated or sloppy
+			// files): copy only what is there, the rest stays zero.
+			PBYTE buf = new BYTE[h->SizeOfRawData]();
+			if(h->PointerToRawData < fileSize)
+			{
+				size_t available = fileSize - h->PointerToRawData;
+				memcpy(buf, lpFileRoot+h->PointerToRawData, h->SizeOfRawData < available ? h->SizeOfRawData : available);
+			}
 			m_lpSections[counter] = buf;
 		}
 
@@ -168,7 +185,7 @@ DWORD PEImage::ParseFile(LPWSTR fileName)
 		if(m_ResourceSection != -1)
 			FindResourceDataSections((PIMAGE_RESOURCE_DIRECTORY)GetImagePtr(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress), 0);
 
-		dwError = 0;
+		dwError = PARSE_OK;
 	}
 	__finally
 	{
@@ -517,22 +534,14 @@ DWORD PEImage::SaveFile(LPWSTR fileName)
 		if(hFile==INVALID_HANDLE_VALUE)
 			__leave;
 
-		// Save to disk so we can update checksum
-		dwError++;
-		if(!WriteFile(hFile, lpFileRoot, GetRawImageSize(), &dwWritten, NULL))
-			__leave;
-
-		// CloseHandle(hFile);
-
-		// Calculate new checksum
+		// Checksum over the image in memory (skips the CheckSum field itself), then write it once.
+		// MapFileAndCheckSum would reopen the file by name, which fails on \\?\ long paths.
 		dwError++;
 		DWORD dwOldCheckSum;
-		if(MapFileAndCheckSum(fileName, &dwOldCheckSum, &lpHeader->OptionalHeader.CheckSum) != CHECKSUM_SUCCESS)
+		if(CheckSumMappedFile(lpFileRoot, GetRawImageSize(), &dwOldCheckSum, &lpHeader->OptionalHeader.CheckSum) == NULL)
 			__leave;
 
-		// Write again
 		dwError++;
-		SetFilePointer(hFile, 0, 0, FILE_BEGIN);
 		if(!WriteFile(hFile, lpFileRoot, GetRawImageSize(), &dwWritten, NULL))
 			__leave;
 
