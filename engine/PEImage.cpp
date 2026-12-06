@@ -12,6 +12,7 @@ PEImage::PEImage(void)
 {
 	m_lpSectionTable = NULL;
 	m_lpSections = NULL;
+	m_OverlaySize = 0;
 
 
 	m_lpExportDirectory = NULL;
@@ -130,6 +131,15 @@ DWORD PEImage::ParseFile(LPWSTR fileName)
 			__leave;
 
 		dwError = PARSE_DAMAGED;
+		// Windows refuses these as well. A zero alignment would divide by zero in FileAlign/SectionAlign,
+		// and without a section there is nothing to put the loader after.
+		DWORD fileAlignment = NtHeader.OptionalHeader.FileAlignment;
+		DWORD sectionAlignment = NtHeader.OptionalHeader.SectionAlignment;
+		if(NtHeader.FileHeader.NumberOfSections == 0 ||
+			fileAlignment == 0 || (fileAlignment & (fileAlignment - 1)) != 0 ||		// must be a power of two
+			sectionAlignment == 0 || (sectionAlignment & (sectionAlignment - 1)) != 0)
+			__leave;
+
 		size_t sectionTableOffset = DosHeader.e_lfanew + sizeof(NtHeader.Signature) + sizeof(IMAGE_FILE_HEADER) + NtHeader.FileHeader.SizeOfOptionalHeader;
 		if(sectionTableOffset + sizeof(IMAGE_SECTION_HEADER) * NtHeader.FileHeader.NumberOfSections > fileSize)
 			__leave;
@@ -146,6 +156,7 @@ DWORD PEImage::ParseFile(LPWSTR fileName)
 
 		NtHeader.FileHeader.SizeOfOptionalHeader = 0x00F0; // Default.
 
+		size_t rawEnd = 0;	// end of the last section's data in the file
 		for(counter = 0; counter < NtHeader.FileHeader.NumberOfSections; counter++)
 		{
 			PIMAGE_SECTION_HEADER h = m_lpSectionTable+counter;
@@ -166,6 +177,25 @@ DWORD PEImage::ParseFile(LPWSTR fileName)
 				memcpy(buf, lpFileRoot+h->PointerToRawData, h->SizeOfRawData < available ? h->SizeOfRawData : available);
 			}
 			m_lpSections[counter] = buf;
+
+			if(h->SizeOfRawData != 0 && (size_t)h->PointerToRawData + h->SizeOfRawData > rawEnd)
+				rawEnd = (size_t)h->PointerToRawData + h->SizeOfRawData;
+		}
+
+		// Overlay: data after the last section, which SaveFile does not write. Installers and self-extractors
+		// keep their payload there. A certificate is stored there too (its directory holds a file offset):
+		// that one is reported separately. Only zero padding does not count.
+		size_t dataEnd = fileSize;
+		DWORD certOffset = NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress;
+		if(certOffset != 0 && certOffset >= rawEnd && certOffset < dataEnd)
+			dataEnd = certOffset;
+		for(size_t i = rawEnd; i < dataEnd; i++)
+		{
+			if(lpFileRoot[i] != 0)
+			{
+				m_OverlaySize = (DWORD)(dataEnd - rawEnd);
+				break;
+			}
 		}
 
 		// Resource stuff 
@@ -620,11 +650,10 @@ void PEImage::FindResourceDataSections(PIMAGE_RESOURCE_DIRECTORY lpDirectory, in
 	}
 }
 
-// Removes all import information but stores wiped info in m_Imports
+// Removes all import information but stores wiped info in Imports. FALSE: too many DLLs for the stub.
 BOOL PEImage::WipeImports(void)
 {
 	PBYTE lpTables = NULL;
-	BOOL bSuccess = FALSE;
 
 	if(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress == 0)
 		return TRUE;
@@ -640,6 +669,18 @@ BOOL PEImage::WipeImports(void)
 	lpTables = GetImagePtr(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
 	if(lpTables != NULL)
 	{
+		// Count the DLLs first, before anything is wiped. Imports has room for IT_SIZE entries and the
+		// stub stops at the first empty one, so at most IT_SIZE - 1 DLLs fit.
+		int dllCount = 0;
+		for(PIMAGE_IMPORT_DESCRIPTOR d = (PIMAGE_IMPORT_DESCRIPTOR)lpTables; d->Name != 0; d++)
+		{
+			if(++dllCount > IT_SIZE - 1)
+			{
+				wprintf(L"Error: the file imports from more than %d DLLs, which is more than the loader supports.\n", IT_SIZE - 1);
+				return FALSE;
+			}
+		}
+
 		PBYTE lpTablePtr = lpTables;
 		IMAGE_IMPORT_DESCRIPTOR tableEntry = {0};
 		memcpy(&tableEntry, lpTablePtr, sizeof(IMAGE_IMPORT_DESCRIPTOR));
@@ -654,7 +695,7 @@ BOOL PEImage::WipeImports(void)
 			Imports[counter].OrigFirstThunk = tableEntry.OriginalFirstThunk;
 			Imports[counter].FirstThunk = tableEntry.FirstThunk;
 
-			while(*pThunkTableEntry != 0)
+			while(pThunkTableEntry != NULL && *pThunkTableEntry != 0)
 			{
 				if(*pThunkTableEntry <= IMAGE_ORDINAL_FLAG64)
 				{
@@ -676,9 +717,7 @@ BOOL PEImage::WipeImports(void)
 			tableEntry.TimeDateStamp = 0;
 			memcpy(lpTablePtr, &tableEntry, sizeof(IMAGE_IMPORT_DESCRIPTOR));
 
-
 			counter++;
-			// TODO : Check max imports
 
 			// Fetch next directory import
 			lpTablePtr += sizeof(IMAGE_IMPORT_DESCRIPTOR);
@@ -689,7 +728,7 @@ BOOL PEImage::WipeImports(void)
 	NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = 0;
 	NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT].VirtualAddress = 0;
 	NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT].Size = 0;
-	return bSuccess;
+	return TRUE;
 }
 
 // Crypts a ansi string at the given Rva
@@ -892,7 +931,7 @@ DWORD PEImage::CompressResources(DWORD &dwResourceRva, DWORD &dwResourceSize, DW
 	// Resource data spread over several sections is not supported here: leave it as is.
 	if(m_ResourceDataSections & ~(1LL << m_ResourceSection))
 	{
-		printf("Resource data is spread over several sections: resources are not compressed.\n");
+		wprintf(L"Resource data is spread over several sections: resources are not compressed.\n");
 		return 0;
 	}
 
@@ -922,98 +961,123 @@ DWORD PEImage::CompressResources(DWORD &dwResourceRva, DWORD &dwResourceSize, DW
 	EnumResources(bCompress, 0, lpDirectory, lpCompressEntries, lpUncompressEntries);
 	DWORD dwCompressEntries = (DWORD)lpCompressEntries.size();
 	DWORD dwUnCompressEntries = (DWORD)lpUncompressEntries.size();
+	if(dwCompressEntries == 0)
+		return 0; // Nothing to do
 
+	// Nothing in the image changes until we know the result fits: until then we only read and build
+	// new buffers, so every check below can simply give up and leave the resources as they are.
+	DWORD dwResourceDirRva = NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress;
+	PIMAGE_SECTION_HEADER pSect = GetSection(m_ResourceSection);
+	DWORD dwSectionEnd = pSect->VirtualAddress + min(pSect->SizeOfRawData, pSect->Misc.VirtualSize);
+
+	// The data of every entry must lie in the raw data of the resource section: that is where we copy it from
 	DWORD dwRawDataStartRva = 0xFFFFFFFF;
 	DWORD dwCompressableSize = 0;
-	for(unsigned int i = 0 ; i < dwCompressEntries; i++)
+	DWORD dwUncompressableSize = 0;
+	for(int list = 0; list < 2; list++)
 	{
-		if(lpCompressEntries[i]->OffsetToData < dwRawDataStartRva)
-			dwRawDataStartRva = lpCompressEntries[i]->OffsetToData;
-
-		dwCompressableSize +=  lpCompressEntries[i]->Size;
-		dwCompressableSize = DWORDAlign(dwCompressableSize);
+		std::vector<PIMAGE_RESOURCE_DATA_ENTRY>& entries = list == 0 ? lpCompressEntries : lpUncompressEntries;
+		DWORD& dwTotal = list == 0 ? dwCompressableSize : dwUncompressableSize;
+		for(PIMAGE_RESOURCE_DATA_ENTRY e : entries)
+		{
+			if(e->OffsetToData < pSect->VirtualAddress || e->OffsetToData > dwSectionEnd || e->Size > dwSectionEnd - e->OffsetToData)
+			{
+				wprintf(L"Resource data lies outside the resource section: resources are not compressed.\n");
+				return 0;
+			}
+			if(e->OffsetToData < dwRawDataStartRva)
+				dwRawDataStartRva = e->OffsetToData;
+			dwTotal = DWORDAlign(dwTotal + e->Size);
+		}
 	}
-
 	if(dwCompressableSize == 0)
 		return 0; // Nothing to do
 
-	DWORD dwUncompressableSize = 0;
-	for(unsigned int i = 0 ; i < dwUnCompressEntries; i++)
-	{
-		if(lpUncompressEntries[i]->OffsetToData < dwRawDataStartRva)
-			dwRawDataStartRva = lpUncompressEntries[i]->OffsetToData;
-
-		dwUncompressableSize += lpUncompressEntries[i]->Size;
-		dwUncompressableSize = DWORDAlign(dwUncompressableSize);
-	}
+	// Layout of the new section: metadata (everything before the first data byte), uncompressed data, compressed data
 	dwRawDataStartRva = DWORDAlign(dwRawDataStartRva);
-	DWORD dwMetaDataSize = dwRawDataStartRva - NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress;
-	//DWORD dwMetaDataSizeAligned = dwMetaDataSize + dwMetaDataSize % 4;
+	DWORD dwMetaDataSize = dwRawDataStartRva - dwResourceDirRva;
 
-	// Create new buffer for UNCOMPRESSABLE data and copy all data to buffer
-	// () zero-fills: the DWORD alignment gaps between entries must not hold leftover heap memory
-	// (that ended up in the compressed data and made the output differ from run to run)
-	PBYTE lpUnCompressableData = new BYTE[dwUncompressableSize]();
+	// The data entries are part of the metadata that is copied as is, with their new offsets. One that lies
+	// among the data would be overwritten.
+	for(int list = 0; list < 2; list++)
+	{
+		for(PIMAGE_RESOURCE_DATA_ENTRY e : list == 0 ? lpCompressEntries : lpUncompressEntries)
+		{
+			if((PBYTE)(e + 1) - lpResources > (ptrdiff_t)dwMetaDataSize)
+			{
+				wprintf(L"Unusual resource layout: resources are not compressed.\n");
+				return 0;
+			}
+		}
+	}
+
+	// Copy the data of each entry into its buffer and remember where it goes. Read through the original
+	// offsets: an entry that is listed twice must still find its data. The buffers start zero-filled, so the
+	// DWORD alignment gaps hold no leftover memory (that would make the output differ from run to run).
+	std::vector<BYTE> uncompressable(dwUncompressableSize);
+	std::vector<DWORD> uncompressOffsets(dwUnCompressEntries);
 	DWORD dwOffset = 0;
-	for(unsigned int i = 0 ; i < dwUnCompressEntries; i++)
+	for(DWORD i = 0 ; i < dwUnCompressEntries; i++)
 	{
-		PBYTE lpEntryData = GetImagePtr(lpUncompressEntries[i]->OffsetToData);
-		memcpy(lpUnCompressableData + dwOffset, lpEntryData, lpUncompressEntries[i]->Size);
+		memcpy(uncompressable.data() + dwOffset, GetImagePtr(lpUncompressEntries[i]->OffsetToData), lpUncompressEntries[i]->Size);
+		uncompressOffsets[i] = dwOffset;
+		dwOffset = DWORDAlign(dwOffset + lpUncompressEntries[i]->Size);
+	}
 
-		// Adjust entries
-		lpUncompressEntries[i]->OffsetToData = dwRawDataStartRva + dwOffset;
-		dwOffset += lpUncompressEntries[i]->Size;
-		dwOffset = DWORDAlign(dwOffset);
-	}	
-
-	// Create new buffer for COMPRESSABLE data and copy all data to buffer.
-	PBYTE lpCompressableData = new BYTE[dwCompressableSize]();
+	std::vector<BYTE> compressable(dwCompressableSize);
+	std::vector<DWORD> compressOffsets(dwCompressEntries);
 	dwOffset = 0;
-	for(unsigned int i = 0 ; i < dwCompressEntries; i++)
+	for(DWORD i = 0 ; i < dwCompressEntries; i++)
 	{
-		PBYTE lpEntryData = GetImagePtr(lpCompressEntries[i]->OffsetToData);
-		memcpy(lpCompressableData + dwOffset, lpEntryData, lpCompressEntries[i]->Size);
-
-		// Adjust entries
-		lpCompressEntries[i]->OffsetToData = dwRawDataStartRva + dwUncompressableSize + dwOffset; // Eerst metadata, dan uncompressed data , en als laatse compressable data
-		dwOffset += lpCompressEntries[i]->Size;
-		dwOffset = DWORDAlign(dwOffset);
+		memcpy(compressable.data() + dwOffset, GetImagePtr(lpCompressEntries[i]->OffsetToData), lpCompressEntries[i]->Size);
+		compressOffsets[i] = dwOffset;
+		dwOffset = DWORDAlign(dwOffset + lpCompressEntries[i]->Size);
 	}
 
 	// PACK_HEADER + LZMA stream; the stub decompresses it in place at the same RVA
-	DWORD iCompressedSize = 0;
-	PBYTE lpCompressBuffer = PackBuffer(lpCompressableData, dwCompressableSize, 0, iCompressedSize);
+	DWORD dwCompressedSize = 0;
+	PBYTE lpCompressBuffer = PackBuffer(compressable.data(), dwCompressableSize, 0, dwCompressedSize);
 	if(lpCompressBuffer == NULL)
-		throw std::bad_alloc();	// the resource entries were already moved: cannot back out here
-
-	// Create new section for resources
-	DWORD dwNewSectionSize = FileAlign(dwMetaDataSize + dwUncompressableSize + iCompressedSize);
-	PBYTE lpNewSection = new BYTE[dwNewSectionSize];
-	RtlZeroMemory(lpNewSection, dwNewSectionSize);
-
-	// Now copy everything to new buffer. Metadata + Uncompressable + Compressed
-	memcpy(lpNewSection, lpResources, dwMetaDataSize);
-	memcpy(lpNewSection + dwMetaDataSize, lpUnCompressableData, dwUncompressableSize);
-	memcpy(lpNewSection + dwMetaDataSize + dwUncompressableSize, lpCompressBuffer, iCompressedSize);
-
-	delete[] lpCompressBuffer;
-	delete[] lpUnCompressableData;
-	delete[] lpCompressableData;
-
-	//if(dwNewSectionSize < FileAlign(m_lpSectionTable[iResourceSection].SizeOfRawData))
 	{
-		// Correct the image information
-		PBYTE lpOldSection = m_lpSections[m_ResourceSection];
-		m_lpSections[m_ResourceSection] = lpNewSection;
-		delete[] lpOldSection;
-		m_lpSectionTable[m_ResourceSection].SizeOfRawData = dwNewSectionSize;
-
-		ValidateHeader();
-
-		dwResourceRva = dwRawDataStartRva + dwUncompressableSize;
-		dwResourceSize = dwCompressableSize;
-		dwResourceSizeCompressed = iCompressedSize;
+		wprintf(L"Resources could not be compressed, stored as is\n");
+		return 0;
 	}
+
+	// Keep the result only when it is smaller and fits in the section, in both forms: Windows maps only
+	// VirtualSize bytes of the file (a longer stream would be cut off), and the stub decompresses into
+	// the same VirtualSize. Already compressed data (ZIP, PNG, ...) can come out larger than it went in.
+	DWORD dwPackedSize = dwMetaDataSize + dwUncompressableSize + dwCompressedSize;
+	DWORD dwUnpackedSize = dwMetaDataSize + dwUncompressableSize + dwCompressableSize;
+	DWORD dwNewSectionSize = FileAlign(dwPackedSize);
+	if(dwNewSectionSize >= pSect->SizeOfRawData || dwPackedSize > pSect->Misc.VirtualSize || dwUnpackedSize > pSect->Misc.VirtualSize)
+	{
+		delete[] lpCompressBuffer;
+		wprintf(L"Resources do not get smaller, stored as is\n");
+		return 0;
+	}
+
+	// From here on the image changes. First point every entry at its new place; the entries are part of
+	// the metadata, which is copied into the new section next.
+	for(DWORD i = 0 ; i < dwUnCompressEntries; i++)
+		lpUncompressEntries[i]->OffsetToData = dwRawDataStartRva + uncompressOffsets[i];
+	for(DWORD i = 0 ; i < dwCompressEntries; i++)
+		lpCompressEntries[i]->OffsetToData = dwRawDataStartRva + dwUncompressableSize + compressOffsets[i];
+
+	PBYTE lpNewSection = new BYTE[dwNewSectionSize]();
+	memcpy(lpNewSection, lpResources, dwMetaDataSize);
+	memcpy(lpNewSection + dwMetaDataSize, uncompressable.data(), dwUncompressableSize);
+	memcpy(lpNewSection + dwMetaDataSize + dwUncompressableSize, lpCompressBuffer, dwCompressedSize);
+	delete[] lpCompressBuffer;
+
+	wprintf(L"Compressed resources from %08X bytes into %08X bytes\n", pSect->SizeOfRawData, dwNewSectionSize);
+	delete[] m_lpSections[m_ResourceSection];	// lpResources pointed into it
+	m_lpSections[m_ResourceSection] = lpNewSection;
+	pSect->SizeOfRawData = dwNewSectionSize;
+	ValidateHeader();
+
+	dwResourceRva = dwRawDataStartRva + dwUncompressableSize;
+	dwResourceSize = dwCompressableSize;
+	dwResourceSizeCompressed = dwCompressedSize;
 	return 0;
 }
 

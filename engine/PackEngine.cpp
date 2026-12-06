@@ -88,7 +88,7 @@ static void PrintParseError(DWORD dwParseStatus, DWORD dwLastError, LPCWSTR lpFi
 		wprintf(L"Error: %s is a 32-bit executable; only x64 (64-bit) files are supported.\n", name.c_str());
 		break;
 	default:
-		wprintf(L"Error: %s is damaged: its headers point past the end of the file.\n", name.c_str());
+		wprintf(L"Error: %s is damaged: its headers are invalid or point past the end of the file.\n", name.c_str());
 		break;
 	}
 }
@@ -203,7 +203,23 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 			delete pImg;
 			return 1;
 		}
-		
+
+		// A .NET assembly is started by the CLR, which reads its metadata straight from the image and never
+		// runs the entry point: the stub would never get to decompress anything.
+		if(pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].VirtualAddress != 0)
+		{
+			wprintf(L"Error: %s is a .NET assembly; only native executables and DLLs can be packed.\n", ShownPath(lpFile).c_str());
+			delete pImg;
+			return 1;
+		}
+
+		if(pImg->GetOverlaySize() != 0)
+		{
+			wprintf(L"Warning: %u bytes of extra data after the last section (overlay) are not copied. Programs that\n"
+				L"         read data from their own file (installers, self-extracting archives) will not work packed.\n",
+				pImg->GetOverlaySize());
+		}
+
 		PIMAGE_SECTION_HEADER pLastSection = 0;
 		lpStubAddress = (PBYTE)goStubGet(STUB_GET_STUBADDRESS);	/*StubAddress*/
 		dwStubSize = (DWORD)goStubGet(STUB_GET_STUBSIZE);		/*StubSize*/
@@ -227,7 +243,11 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 		// Imports
 		//
 		wprintf(L"Clearing imports...\n");
-		pImg->WipeImports();
+		if(!pImg->WipeImports())
+		{
+			delete pImg;
+			return 1;
+		}
 		goStubSet(STUB_SET_IMPORTS, (LONGLONG)&pImg->Imports,0,0);
 
 		//

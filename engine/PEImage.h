@@ -13,7 +13,7 @@ enum ParseResult
 	PARSE_CANNOT_READ,		// empty file, or it could not be mapped
 	PARSE_NOT_PE,			// no MZ / PE signature, or too small for the headers
 	PARSE_NOT_X64,			// a PE, but not PE32+ (32-bit)
-	PARSE_DAMAGED,			// headers point past the end of the file
+	PARSE_DAMAGED,			// invalid headers, or they point past the end of the file
 };
 
 struct IMPORT_RVA_INFO
@@ -36,6 +36,8 @@ public:
 private:
 	// File Size without overlay 
 	int m_FileSize;
+	// Bytes after the last section (not counting a certificate), 0 when there are none
+	DWORD m_OverlaySize;
 	PIMAGE_SECTION_HEADER m_lpSectionTable;
 
 	// Raw data of sections
@@ -71,6 +73,8 @@ private:
 public:
 	// Parse a PE-Image (x64)
 	DWORD ParseFile(LPWSTR fileName);
+	// Size of the overlay (data after the last section) that packing drops
+	DWORD GetOverlaySize() const { return m_OverlaySize; }
 	// Appends a new section at the end of the PEImage
 	DWORD AppendSection(PIMAGE_SECTION_HEADER pSection, PBYTE lpData);
 	// Converts an Rva to an offset
@@ -85,7 +89,7 @@ public:
 	PBYTE GetImagePtr(DWORD dwRva);
 	// Return pointer to specified IMAGE_SECTIONHEADER
 	PIMAGE_SECTION_HEADER GetSection(int SectionNo);
-	// Removes all import information
+	// Removes all import information (FALSE: more DLLs than the stub supports, nothing changed)
 	BOOL WipeImports(void);
 	// Compresses the PE sections
 	LONGLONG CompressPE(void);
