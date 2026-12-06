@@ -1,0 +1,34 @@
+# Build output
+/build/
+[Bb]in/
+[Oo]bj/
+out/
+
+# Compiler / linker artefacts
+*.obj
+*.o
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.map
+*.fas
+
+# Visual Studio / Rider
+.vs/
+*.user
+*.suo
+*.sdf
+*.ipch
+ipch/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+
+# Private notes (kept local)
+CLAUDE.md
+CLAUDE.local.md
