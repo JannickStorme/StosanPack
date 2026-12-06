@@ -2,8 +2,10 @@
 #include "PEImage.h"
 #include "LoaderStub.h"
 #include <conio.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string>
+#include <vector>
 #define OPTION_COMPRESS					0x00000001
 #define OPTION_COMPRESS_RESOURCES		0x00000002
 
@@ -180,6 +182,39 @@ int wmain(int argc, wchar_t* argv[])
 }
 
 
+// Base-relocation blocks for the given RVAs (ascending), each a 64-bit VA to fix (IMAGE_REL_BASED_DIR64).
+// A block covers one 4 KB page: an 8-byte header (page RVA, block size) and a 2-byte entry per address
+// (type in the top 4 bits, offset in the page below), padded to a DWORD with an entry of type 0.
+static std::vector<BYTE> BuildRelocationBlocks(const std::vector<DWORD>& rvas)
+{
+	std::vector<BYTE> blocks;
+	size_t blockStart = 0;		// offset of the current block in blocks
+	auto header = [&]() { return (PIMAGE_BASE_RELOCATION)&blocks[blockStart]; };
+	auto addWord = [&](WORD w)
+	{
+		blocks.push_back((BYTE)w);
+		blocks.push_back((BYTE)(w >> 8));
+		header()->SizeOfBlock += sizeof(WORD);
+	};
+	for(size_t i = 0; i < rvas.size(); i++)
+	{
+		DWORD dwPage = rvas[i] & ~0xFFFu;
+		if(i == 0 || header()->VirtualAddress != dwPage)
+		{
+			if(i != 0 && header()->SizeOfBlock % 4 != 0)
+				addWord(IMAGE_REL_BASED_ABSOLUTE << 12);		// padding
+			blockStart = blocks.size();
+			blocks.resize(blockStart + sizeof(IMAGE_BASE_RELOCATION));
+			header()->VirtualAddress = dwPage;
+			header()->SizeOfBlock = sizeof(IMAGE_BASE_RELOCATION);
+		}
+		addWord((WORD)((IMAGE_REL_BASED_DIR64 << 12) | (rvas[i] & 0xFFF)));
+	}
+	if(!blocks.empty() && header()->SizeOfBlock % 4 != 0)
+		addWord(IMAGE_REL_BASED_ABSOLUTE << 12);
+	return blocks;
+}
+
 int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 {
 	PEImage* pImg = NULL;
@@ -215,8 +250,10 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 
 		if(pImg->GetOverlaySize() != 0)
 		{
-			wprintf(L"Warning: %u bytes of extra data after the last section (overlay) are not copied. Programs that\n"
-				L"         read data from their own file (installers, self-extracting archives) will not work packed.\n",
+			// It is copied right behind the packed image. A program that looks for it there (after its last
+			// section, or by searching the file) still finds it; one that stored a fixed file offset does not.
+			wprintf(L"Note: %u bytes of extra data after the last section (overlay) are copied to the end of the packed\n"
+				L"      file. A program that reads it at a fixed file offset (some installers) will not find it there.\n",
 				pImg->GetOverlaySize());
 		}
 
@@ -229,14 +266,12 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 		qwOep = pImg->NtHeader.OptionalHeader.AddressOfEntryPoint;
 		goStubSet(STUB_SET_OEP, qwOep,0,0);
 
-		// RVA (delta) corrections
+		// The stub becomes a new section right after the last one (AppendSection puts it there). Its own
+		// RVAs and VAs are offsets in the stub plus this delta.
 		pLastSection = pImg->GetSection(pImg->NtHeader.FileHeader.NumberOfSections-1);
-		LONGLONG delta = pLastSection->VirtualAddress + pLastSection->Misc.VirtualSize;
-		goStubSet(STUB_SET_FIXUP_RVA, delta, 0, 0);
-
-		// VA (delta) corrections
-		delta = pLastSection->VirtualAddress + pLastSection->Misc.VirtualSize + pImg->NtHeader.OptionalHeader.ImageBase;
-		goStubSet(STUB_SET_FIXUP_VA, delta, 0, 0);
+		DWORD dwStubRva = pImg->SectionAlign(pLastSection->VirtualAddress + pLastSection->Misc.VirtualSize);
+		goStubSet(STUB_SET_FIXUP_RVA, dwStubRva, 0, 0);
+		goStubSet(STUB_SET_FIXUP_VA, dwStubRva + pImg->NtHeader.OptionalHeader.ImageBase, 0, 0);
 
 
 		//
@@ -266,6 +301,23 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 			memcpy(&tlsOriginalDir, dir, sizeof(tlsOriginalDir));
 		}
 		goStubSet(STUB_SET_TLS, (LONGLONG)&tlsOriginalDir, 0, 0);
+
+		// Windows copies the TLS template (initial values of thread_local variables) into every thread that
+		// exists when the image is loaded, before the stub runs: the loader's worker threads, and for a DLL
+		// every thread of the host. The original template is still compressed then, so a copy goes into
+		// .ldata right behind the stub, and the proxy directory points at it. Pointers in it get relocations
+		// of their own (below), so the copy is right even when the image is loaded at another base.
+		std::vector<BYTE> tlsTemplate;
+		std::vector<DWORD> tlsTemplateRelocations;	// offsets in the template
+		if(!pImg->ReadTlsTemplate(tlsTemplate, tlsTemplateRelocations))
+		{
+			wprintf(L"Error: the TLS template is damaged (it points outside the file's data).\n");
+			delete pImg;
+			return 1;
+		}
+		DWORD dwTemplateOffset = (dwStubSize + 15) & ~15u;	// in .ldata
+		if(!tlsTemplate.empty())
+			goStubSet(STUB_SET_TLS_TEMPLATE, pImg->NtHeader.OptionalHeader.ImageBase + dwStubRva + dwTemplateOffset, tlsTemplate.size(), 0);
 
 
 		//
@@ -332,14 +384,39 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 		// Add new section
 		//
 		wprintf(L"Appending new section...\n");
+
+		// The packed image's own relocations. Windows applies them before the stub runs, so they only cover
+		// what the loader itself reads: the 4 VAs of the TLS proxy directory, the first entry of its callback
+		// array, and the pointers in the TLS template copy. (The original relocations are applied later, by
+		// the stub.) Without a template the proxy's template VAs stay 0, and 0 must not be relocated.
+		DWORD_PTR stubAddress = (DWORD_PTR)lpStubAddress;
+		DWORD dwTlsProxy = (DWORD)((DWORD_PTR)goStubGet(STUB_GET_TLS_DIRECTORY) - stubAddress);
+		std::vector<DWORD> relocationRvas;
+		if(!tlsTemplate.empty())
+		{
+			relocationRvas.push_back(dwStubRva + dwTlsProxy + offsetof(IMAGE_TLS_DIRECTORY64, StartAddressOfRawData));
+			relocationRvas.push_back(dwStubRva + dwTlsProxy + offsetof(IMAGE_TLS_DIRECTORY64, EndAddressOfRawData));
+		}
+		relocationRvas.push_back(dwStubRva + dwTlsProxy + offsetof(IMAGE_TLS_DIRECTORY64, AddressOfIndex));
+		relocationRvas.push_back(dwStubRva + dwTlsProxy + offsetof(IMAGE_TLS_DIRECTORY64, AddressOfCallBacks));
+		relocationRvas.push_back(dwStubRva + (DWORD)((DWORD_PTR)goStubGet(STUB_GET_TLS_CALLBACKS) - stubAddress));
+		for(DWORD dwOffset : tlsTemplateRelocations)
+			relocationRvas.push_back(dwStubRva + dwTemplateOffset + dwOffset);
+		std::vector<BYTE> relocationBlocks = BuildRelocationBlocks(relocationRvas);
+
+		// .ldata: the stub, the TLS template copy, the relocation blocks
+		DWORD dwRelocationOffset = (dwTemplateOffset + (DWORD)tlsTemplate.size() + 3) & ~3u;
+		DWORD dwLdataSize = dwRelocationOffset + (DWORD)relocationBlocks.size();
 		IMAGE_SECTION_HEADER loader = {0};
 		loader.Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
 		memcpy(loader.Name, ".ldata", 6);
-		loader.SizeOfRawData = pImg->FileAlign(dwStubSize);
-		loader.Misc.VirtualSize = pImg->SectionAlign(dwStubSize);
-		lpStub = new BYTE[pImg->FileAlign(dwStubSize)];
-		ZeroMemory(lpStub, pImg->FileAlign(dwStubSize));
+		loader.SizeOfRawData = pImg->FileAlign(dwLdataSize);
+		loader.Misc.VirtualSize = pImg->SectionAlign(dwLdataSize);
+		lpStub = new BYTE[loader.SizeOfRawData]();
 		memcpy(lpStub, lpStubAddress, dwStubSize);
+		if(!tlsTemplate.empty())
+			memcpy(lpStub + dwTemplateOffset, tlsTemplate.data(), tlsTemplate.size());
+		memcpy(lpStub + dwRelocationOffset, relocationBlocks.data(), relocationBlocks.size());
 		pImg->AppendSection(&loader, lpStub);
 		delete[] lpStub;
 		lpStub = NULL;
@@ -381,14 +458,9 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 			+ (DWORD)goStubGet(STUB_GET_IMPORTTABLE)  // ImportTable
 			- (DWORD)goStubGet(STUB_GET_STUBADDRESS);	// LoaderStub
 
-		// Fake relocation
-		// write back fake relocation directory
-		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress = loader.VirtualAddress 
-			+ (DWORD)goStubGet(STUB_GET_RELOCATION_DIRECTORY)  // RelocationDirectory
-			- (DWORD)goStubGet(STUB_GET_STUBADDRESS);	// LoaderStub
-		// The stub's fake directory is a single block; its size is that block's SizeOfBlock.
-		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size =
-			((PIMAGE_BASE_RELOCATION)goStubGet(STUB_GET_RELOCATION_DIRECTORY))->SizeOfBlock;
+		// The packed image's own relocation blocks (see above)
+		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress = loader.VirtualAddress + dwRelocationOffset;
+		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size = (DWORD)relocationBlocks.size();
 
 		// If there is TLS then we need to overwrite with our own proxy
 		if(pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress != 0)
@@ -411,7 +483,10 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress = 0;
 		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size = 0;
 
-		// Clear image directories that are no longer needed after packing
+		// Clear image directories that are no longer needed after packing. Old-style COFF symbols (MinGW) sit in
+		// the overlay, which moves: drop the pointer to them as well.
+		pImg->NtHeader.FileHeader.PointerToSymbolTable = 0;
+		pImg->NtHeader.FileHeader.NumberOfSymbols = 0;
 		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT].VirtualAddress = 0;
 		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT].Size = 0;
 		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0;

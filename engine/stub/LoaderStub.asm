@@ -22,6 +22,10 @@ public _VirtualFree
 
 IT_SIZE equ  60h
 
+; Exit codes Windows itself uses when an exe's import cannot be resolved
+STATUS_DLL_NOT_FOUND			= 0C0000135h
+STATUS_ENTRYPOINT_NOT_FOUND		= 0C0000139h
+
 
 struct IMPORT_RVA_INFO
 	DllNameRVA 			dd	?
@@ -74,10 +78,17 @@ LoaderStub:
 	
 LoaderDLLStub:
 	cmp rdx, DLL_PROCESS_ATTACH
-	jne Goto_Oep	; Lol, we gaan dit er best niet inlaten, lol lol
-	;db 0xeb, 0xfe
+	je @f
+		; Not the first call: the stub already ran. If it failed, the original code was never set up,
+		; so do not call it (Windows still sends DLL_PROCESS_DETACH after a failed attach).
+		cmp [_StubFailed], TRUE
+		jne Goto_Oep
+		mov eax, TRUE
+		ret
+	@@:
+	mov [_IsDll], TRUE
 	mov [_ImageBase], rcx
-		
+
 Not_A_Dll:
 	push rcx
 	push rdx
@@ -89,7 +100,10 @@ Not_A_Dll:
 	PUSH R13
 	PUSH R14
 	PUSH R15
-	SUB RSP, 28h	; Voorlopig genoeg voor 4 parameters
+	SUB RSP, 28h	; Shadow space for 4 parameters, keeps the stack 16-byte aligned
+	; Remembered for ImportFailed, which returns from here when a DLL cannot be set up
+	mov [_EntryStack], rsp
+	mov [_EntryFrame], rbp
 
 	; 
 	; GET SOME API's
@@ -428,19 +442,21 @@ proc SafeLoadLibraryA lpDllName
 		ret
 	.endif
 	
-	fastcall [_GetLastError]
-	
-	lea rcx, [szBuffer]
-	lea rdx, [szLoadLibraryError]
-	mov r8, [lpDllName]
-	fastcall [_sprintf], rcx, rdx, r8, rax
-	
-	; report and exit
-	lea rdx, [szBuffer]
-	lea r8, [szStosanPack]
-	fastcall [_MessageBoxA], NULL, rdx, r8, 0x00000010
-	fastcall [_ExitProcess]
-	ret
+	cmp [_IsDll], TRUE			; A DLL fails quietly, like Windows does for a missing dependency
+	je @f
+		fastcall [_GetLastError]
+
+		lea rcx, [szBuffer]
+		lea rdx, [szLoadLibraryError]
+		mov r8, [lpDllName]
+		fastcall [_sprintf], rcx, rdx, r8, rax
+
+		lea rdx, [szBuffer]
+		lea r8, [szStosanPack]
+		fastcall [_MessageBoxA], NULL, rdx, r8, 0x00000010
+	@@:
+	mov ecx, STATUS_DLL_NOT_FOUND
+	jmp ImportFailed
 endp
 
 
@@ -456,6 +472,9 @@ proc SafeGetProcAddress hModule, lpApiName
 		ret
 	.endif
 	
+	cmp [_IsDll], TRUE			; A DLL fails quietly, like Windows does for a missing entry point
+	je .Failed
+
 	fastcall [_GetLastError]
 	mov [dwLastError], eax
 
@@ -480,13 +499,44 @@ proc SafeGetProcAddress hModule, lpApiName
 	lea r9, [szFileName]
 	fastcall [_sprintf], rcx, rdx, r8, r9, [dwLastError]
 
-	; report and exit
 	lea rdx, [szBuffer]
 	lea r8, [szStosanPack]
 	fastcall [_MessageBoxA], NULL, rdx, r8, 0x00000010
-	fastcall [_ExitProcess]
+
+	.Failed:
+	mov ecx, STATUS_ENTRYPOINT_NOT_FOUND
+	jmp ImportFailed
+endp
+
+
+; An import could not be resolved (ecx = NTSTATUS, the code Windows itself uses for this).
+; Reached by a jmp from inside nested procs, so the stack is unwound by hand.
+ImportFailed:
+	cmp [_IsDll], TRUE
+	je @f
+		; An exe cannot run without its imports: stop, with the exit code Windows would give
+		and rsp, -16				; aligned stack for the call, whatever proc we came from
+		sub rsp, 20h
+		call qword [_ExitProcess]
+	@@:
+	; A DLL returns FALSE from its entry point: Windows unloads it and LoadLibrary fails, instead of the
+	; whole host process being stopped. Back to the stack and frame of the entry, then the normal epilogue.
+	mov [_StubFailed], TRUE
+	mov rsp, [_EntryStack]
+	mov rbp, [_EntryFrame]
+	ADD RSP, 28h
+	POP R15
+	POP R14
+	POP R13
+	POP R12
+	POP RDI
+	POP RSI
+	pop r9
+	pop r8
+	pop rdx
+	pop rcx
+	xor eax, eax				; FALSE
 	ret
-endp	
 
 
 proc RebuildImportEntries uses rsi rdi r12, lpDllName, origFirstThunk, firstThunk
@@ -1161,6 +1211,10 @@ BcjDecode:
 	_NtDllBase				DQ 0
 	_ImageBase				DQ 0
 	_FileImageBase			DQ 0	; Image base as specified in the PE header
+	_EntryStack				DQ 0	; rsp after the entry's pushes (for ImportFailed)
+	_EntryFrame				DQ 0	; rbp at entry: procs use it as frame pointer
+	_IsDll					DQ 0	; Started through LoaderDLLStub (qwords keep the data after them aligned)
+	_StubFailed				DQ 0	; A DLL could not be set up: its entry point returned FALSE
 	_CompressedSections 	DQ 0
 
 	_GetModuleHandle		DQ 0
@@ -1329,8 +1383,8 @@ szLoadLibraryA:		DB 0,0,"LoadLibraryA",0		; Hint plus function string
 
 ;ALIGN 8
 NEW_IAT:
-_GetProcAddress:	DQ szGetProcAddress-LoaderStub		; Initialiseer met offset binnen huidige section
-_LoadLibraryA:		DQ szLoadLibraryA-LoaderStub		; Initialiseer met offset binnen huidige section
+_GetProcAddress:	DQ szGetProcAddress-LoaderStub		; Initialised with the offset in the stub (STUB_SET_FIXUP_RVA adds the RVA)
+_LoadLibraryA:		DQ szLoadLibraryA-LoaderStub		; Initialised with the offset in the stub (STUB_SET_FIXUP_RVA adds the RVA)
 					DQ 0								; End of IAT
 
 ALIGN 4
@@ -1356,22 +1410,10 @@ nop
 nop
 nop
 
-;--------------------------------------------------------------------------------------------------------------
-;									Fake relocation directory 
-;--------------------------------------------------------------------------------------------------------------
-align 4
-RelocationDirectory:		
-PageRVA						dd 0
-BlockSize					dd RelocationDirectoryEnd-RelocationDirectory ; 2x4 + 6*2 = 20
-fix_tlsStartRaw				dw 0	; tls_proxy.StartAddressOfRawData
-fix_tlsEndRaw				dw 0	; tls_proxy.EndAddressOfRawData
-fix_tlsIndex				dw 1
-fix_tlsCallbackArray		dw 2
-fix_myTlsCallback			dw 3
-relocationpadding			dw 0 ; type 0 = padding, keeps the block dword aligned
-RelocationDirectoryEnd:
+; The packed image's own relocation blocks (for the VAs in tls_proxy and tlsCallbackArray) and a copy of the
+; TLS template are not part of the stub: the builder appends them behind it in .ldata (see ProtectFile).
 
-align 4	; Om ervoor te zorgen dat StubStop DWORD aligned is. 
+align 4	; Keeps StubStop DWORD aligned
 dd 0
 StubStop:		
 
@@ -1395,6 +1437,7 @@ STUB_SET_RELOCATIONS			= 	5
 STUB_SET_RESOURCES				= 	6
 STUB_SET_TLS					= 	7
 STUB_SET_IMAGEBASE				=	8
+STUB_SET_TLS_TEMPLATE			=	9
  
 goStubSet:  
  	push rsi
@@ -1430,47 +1473,6 @@ goStubSet:
 		mov qword[rax], szLoadLibraryA-LoaderStub		; Rva LoadLibraryA
 		add qword[_LoadLibraryA], rcx
 		
-
-		; Relocations fixup. Relocations are needed by Tls Directory
-		lea rax, [PageRVA]
-		mov r8d, tls_proxy-LoaderStub
-		add r8d, ecx
-		and r8d, 0xFFFFF000
-		mov dword[rax], r8d
-		
-		; Now the relocation entries for TLS
-		mov r8, tls_proxy-LoaderStub			; StartAddressOfRawData
-		add r8, rcx
-		sub r8d, dword[PageRVA]
-		or r8w, 0A000h
-		mov word[fix_tlsStartRaw], r8w
-
-		mov r8, tls_proxy-LoaderStub+8			; EndAddressOfRawData
-		add r8, rcx
-		sub r8d, dword[PageRVA]
-		or r8w, 0A000h
-		mov word[fix_tlsEndRaw], r8w
-
-		;mov r8, tlsIndex-LoaderStub
-		mov r8, tls_proxy-LoaderStub+16
-		add r8, rcx
-		sub r8d, dword[PageRVA]
-		or r8w, 0A000h
-		mov word[fix_tlsIndex], r8w
-		
-		;mov r8, tlsCallbackArray-LoaderStub
-		mov r8, tls_proxy-LoaderStub+24
-		add r8, rcx
-		sub r8d, dword[PageRVA]
-		or r8w, 0A000h
-		mov word[fix_tlsCallbackArray], r8w
-
-		;mov r8, myTlsCallback-LoaderStub
-		mov r8, tlsCallbackArray-LoaderStub
-		add r8, rcx
-		sub r8d, dword[PageRVA]
-		or r8w, 0A000h
-		mov word[fix_myTlsCallback], r8w
 
 		jmp .ExitStub
 	@@:
@@ -1550,6 +1552,14 @@ goStubSet:
 
 		jmp .ExitStub
 	@@:
+
+	cmp rcx, STUB_SET_TLS_TEMPLATE		; VA and size of the copy of the TLS template behind the stub
+	jne @f
+		mov [tls_proxy.StartAddressOfRawData], rdx
+		add rdx, r8
+		mov [tls_proxy.EndAddressOfRawData], rdx
+		jmp .ExitStub
+	@@:
 	
 	.ExitStub:
 	pop rdi
@@ -1561,8 +1571,8 @@ STUB_GET_STUBSIZE				=	0
 STUB_GET_STUBADDRESS			=	1
 STUB_GET_IMPORTTABLE			=	2
 STUB_GET_DLL_ENTRYPOINT			=	3
-STUB_GET_RELOCATION_DIRECTORY	= 	4
 STUB_GET_TLS_DIRECTORY			= 	5
+STUB_GET_TLS_CALLBACKS			=	6
 
 
 ; Functions called from within C++ code to give us some needed information.
@@ -1593,15 +1603,16 @@ goStubGet:
 		jmp .ExitStub
 	@@:
 
-	cmp rcx, STUB_GET_RELOCATION_DIRECTORY
-	jne @f 	
-		lea rax, [RelocationDirectory]	
-		jmp .ExitStub
-	@@:
 	
 	cmp rcx, STUB_GET_TLS_DIRECTORY	; Get address of Tls-Proxy
 	jne @f
 		lea rax, [tls_proxy]
+		jmp .ExitStub
+	@@:
+
+	cmp rcx, STUB_GET_TLS_CALLBACKS	; Get address of the proxy's callback array
+	jne @f
+		lea rax, [tlsCallbackArray]
 		jmp .ExitStub
 	@@:
 	

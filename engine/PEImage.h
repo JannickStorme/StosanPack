@@ -36,8 +36,8 @@ public:
 private:
 	// File Size without overlay 
 	int m_FileSize;
-	// Bytes after the last section (not counting a certificate), 0 when there are none
-	DWORD m_OverlaySize;
+	// Data after the last section (not counting a certificate), copied to the end of the packed file
+	std::vector<BYTE> m_Overlay;
 	PIMAGE_SECTION_HEADER m_lpSectionTable;
 
 	// Raw data of sections
@@ -47,6 +47,8 @@ private:
 	LONGLONG m_ResourceDataSections;
 	// The resource tree points outside the file's data, or loops: resources are left alone
 	BOOL m_ResourcesDamaged;
+	// End (RVA) of the resource directories, entries and names: they must all come before the resource data
+	DWORD m_ResourceTreeEnd;
 
 	// Export information
 	PIMAGE_EXPORT_DIRECTORY m_lpExportDirectory;
@@ -76,7 +78,7 @@ public:
 	// Parse a PE-Image (x64)
 	DWORD ParseFile(LPWSTR fileName);
 	// Size of the overlay (data after the last section) that packing drops
-	DWORD GetOverlaySize() const { return m_OverlaySize; }
+	DWORD GetOverlaySize() const { return (DWORD)m_Overlay.size(); }
 	// Appends a new section at the end of the PEImage
 	DWORD AppendSection(PIMAGE_SECTION_HEADER pSection, PBYTE lpData);
 	// Converts an Rva to an offset
@@ -107,5 +109,8 @@ public:
 	// Reads the exports; dwSize = size of the new .edata (0: none). FALSE when the tables are damaged
 	BOOL ReadExports(DWORD& dwSize);
 	void WriteExports( PBYTE lpExportStub , DWORD sectionRVA);
+
+	// Reads the TLS template and the offsets in it that the original relocations fix. FALSE when damaged
+	BOOL ReadTlsTemplate(std::vector<BYTE>& bytes, std::vector<DWORD>& relocations);
 
 };

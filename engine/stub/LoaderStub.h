@@ -22,8 +22,8 @@ __int64 goStubGet( __int64 part);
 #define STUB_GET_STUBADDRESS			1
 #define STUB_GET_IMPORTTABLE			2
 #define STUB_GET_DLL_ENTRYPOINT			3
-#define STUB_GET_RELOCATION_DIRECTORY	4
 #define STUB_GET_TLS_DIRECTORY			5
+#define STUB_GET_TLS_CALLBACKS			6	// Address of the proxy's TLS callback array
 
 // 
 // Setters
@@ -38,6 +38,7 @@ __int64 goStubGet( __int64 part);
 #define STUB_SET_RESOURCES				 	6
 #define STUB_SET_TLS					 	7
 #define STUB_SET_IMAGEBASE					8
+#define STUB_SET_TLS_TEMPLATE				9	// VA and size of the TLS template copy behind the stub
 
 //
 // Header in front of every compressed block (section or resource chunk). Must match PACK_HEADER in LoaderStub.asm.

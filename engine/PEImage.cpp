@@ -6,14 +6,15 @@
 #include <stdlib.h>
 #include <new>
 #include <string>
+#include <algorithm>
 
 PEImage::PEImage(void)
 	: m_lpSections(NULL)
 {
 	m_lpSectionTable = NULL;
 	m_lpSections = NULL;
-	m_OverlaySize = 0;
 	m_ResourcesDamaged = FALSE;
+	m_ResourceTreeEnd = 0;
 
 
 	m_lpExportDirectory = NULL;
@@ -162,6 +163,10 @@ DWORD PEImage::ParseFile(LPWSTR fileName)
 		{
 			PIMAGE_SECTION_HEADER h = m_lpSectionTable+counter;
 
+			// A VirtualSize of 0 means "the same as SizeOfRawData" to Windows (some linkers write it that way)
+			if(h->Misc.VirtualSize == 0)
+				h->Misc.VirtualSize = h->SizeOfRawData;
+
 			// Make sure everything is properly aligned
 			h->PointerToRawData = FileAlign(h->PointerToRawData);
 			h->SizeOfRawData = FileAlign(h->SizeOfRawData);
@@ -183,8 +188,8 @@ DWORD PEImage::ParseFile(LPWSTR fileName)
 				rawEnd = (size_t)h->PointerToRawData + h->SizeOfRawData;
 		}
 
-		// Overlay: data after the last section, which SaveFile does not write. Installers and self-extractors
-		// keep their payload there. A certificate is stored there too (its directory holds a file offset):
+		// Overlay: data after the last section. Installers and self-extractors keep their payload there; SaveFile
+		// writes it after the packed image. A certificate is stored there too (its directory holds a file offset):
 		// that one is reported separately. Only zero padding does not count.
 		size_t dataEnd = fileSize;
 		DWORD certOffset = NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress;
@@ -194,7 +199,7 @@ DWORD PEImage::ParseFile(LPWSTR fileName)
 		{
 			if(lpFileRoot[i] != 0)
 			{
-				m_OverlaySize = (DWORD)(dataEnd - rawEnd);
+				m_Overlay.assign(lpFileRoot + rawEnd, lpFileRoot + dataEnd);
 				break;
 			}
 		}
@@ -214,6 +219,7 @@ DWORD PEImage::ParseFile(LPWSTR fileName)
 		}
 		m_ResourceDataSections = 0;
 		m_ResourcesDamaged = FALSE;
+		m_ResourceTreeEnd = 0;
 		if(m_ResourceSection != -1)
 			m_ResourcesDamaged = !FindResourceDataSections(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress, 0);
 
@@ -398,6 +404,62 @@ void PEImage::WriteExports( PBYTE lpExportStub , DWORD sectionRVA)
 }
 
 
+// Reads the TLS template (the initial values of thread_local variables) and the offsets in it that the
+// original relocations fix. Windows copies the template into every thread that exists when the image is
+// loaded, before the stub runs, so the builder puts a copy where it is never compressed (see ProtectFile).
+// FALSE when the TLS directory or the template points outside the file's data. No TLS, or TLS without a
+// template (only callbacks): TRUE with empty results.
+BOOL PEImage::ReadTlsTemplate(std::vector<BYTE>& bytes, std::vector<DWORD>& relocations)
+{
+	bytes.clear();
+	relocations.clear();
+	DWORD dwTlsRva = NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
+	if(dwTlsRva == 0)
+		return TRUE;
+	PIMAGE_TLS_DIRECTORY64 lpTls = (PIMAGE_TLS_DIRECTORY64)GetImagePtr(dwTlsRva, sizeof(IMAGE_TLS_DIRECTORY64));
+	if(lpTls == NULL)
+		return FALSE;
+	if(lpTls->StartAddressOfRawData == 0 && lpTls->EndAddressOfRawData == 0)
+		return TRUE;
+
+	// The directory holds VAs, at the preferred base
+	ULONGLONG qwBase = NtHeader.OptionalHeader.ImageBase;
+	if(lpTls->StartAddressOfRawData < qwBase || lpTls->EndAddressOfRawData < lpTls->StartAddressOfRawData ||
+		lpTls->EndAddressOfRawData - qwBase > 0xFFFFFFFF)
+		return FALSE;
+	DWORD dwStart = (DWORD)(lpTls->StartAddressOfRawData - qwBase);
+	DWORD dwSize = (DWORD)(lpTls->EndAddressOfRawData - lpTls->StartAddressOfRawData);
+	PBYTE lpTemplate = GetImagePtr(dwStart, dwSize);
+	if(lpTemplate == NULL)
+		return FALSE;
+	bytes.assign(lpTemplate, lpTemplate + dwSize);
+
+	// The template can hold pointers (a thread_local pointer with a constant initial value): find the DIR64
+	// relocations inside it. A damaged block ends the walk, like it does in the stub.
+	DWORD dwRelocRva = NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
+	DWORD dwRelocSize = NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+	for(DWORD dwOffset = 0; dwRelocRva != 0 && dwOffset + sizeof(IMAGE_BASE_RELOCATION) <= dwRelocSize; )
+	{
+		PIMAGE_BASE_RELOCATION lpBlock = (PIMAGE_BASE_RELOCATION)GetImagePtr(dwRelocRva + dwOffset, sizeof(IMAGE_BASE_RELOCATION));
+		if(lpBlock == NULL || lpBlock->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) || lpBlock->SizeOfBlock > dwRelocSize - dwOffset)
+			break;
+		DWORD dwEntries = (lpBlock->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
+		PWORD lpEntries = (PWORD)GetImagePtr(dwRelocRva + dwOffset + sizeof(IMAGE_BASE_RELOCATION), dwEntries * sizeof(WORD));
+		if(lpEntries == NULL)
+			break;
+		for(DWORD i = 0; i < dwEntries; i++)
+		{
+			DWORD dwRva = lpBlock->VirtualAddress + (lpEntries[i] & 0xFFF);
+			if((lpEntries[i] >> 12) == IMAGE_REL_BASED_DIR64 && dwRva >= dwStart && dwRva - dwStart + sizeof(ULONGLONG) <= dwSize)
+				relocations.push_back(dwRva - dwStart);
+		}
+		dwOffset += lpBlock->SizeOfBlock;
+	}
+	std::sort(relocations.begin(), relocations.end());
+	return TRUE;
+}
+
+
 // Appends a new section at the end of the PEImage
 DWORD PEImage::AppendSection(PIMAGE_SECTION_HEADER pNewSect, PBYTE lpSectData)
 {
@@ -427,8 +489,10 @@ DWORD PEImage::AppendSection(PIMAGE_SECTION_HEADER pNewSect, PBYTE lpSectData)
 	memcpy(lpTemp, lpSectData, pNewSect->SizeOfRawData);
 	lpSections[NtHeader.FileHeader.NumberOfSections] = lpTemp;
 
-	// Finally update member
+	// Finally update member. The old arrays only held copies of the headers and the section pointers.
 	NtHeader.FileHeader.NumberOfSections++;
+	delete[] m_lpSectionTable;
+	delete[] m_lpSections;
 	m_lpSectionTable = lpSectionTable;
 	m_lpSections = lpSections;
 
@@ -546,7 +610,7 @@ void PEImage::ValidateHeader(void)
 	}
 	NtHeader.OptionalHeader.SizeOfCode = dwSizeOfCode;
 	NtHeader.OptionalHeader.SizeOfInitializedData = dwSizeOfData;
-	NtHeader.OptionalHeader.SizeOfInitializedData = dwSizeOfUnInitData;
+	NtHeader.OptionalHeader.SizeOfUninitializedData = dwSizeOfUnInitData;
 }
 
 // Writes back the PEImage to disk
@@ -563,8 +627,12 @@ DWORD PEImage::SaveFile(LPWSTR fileName)
 		DWORD dwWritten = 0;
 		DeleteFile(fileName);
 
+		// The packed image, then the overlay (if any) right behind it, where "the end of the last section" is now
+		DWORD dwImageSize = GetRawImageSize();
+		DWORD dwFileSize = dwImageSize + (DWORD)m_Overlay.size();
+
 		dwError++;
-		lpFileRoot = (PBYTE)VirtualAlloc(NULL, GetRawImageSize(), MEM_COMMIT, PAGE_READWRITE);
+		lpFileRoot = (PBYTE)VirtualAlloc(NULL, dwFileSize, MEM_COMMIT, PAGE_READWRITE);
 		if(lpFileRoot == NULL)
 			__leave;
 
@@ -584,6 +652,8 @@ DWORD PEImage::SaveFile(LPWSTR fileName)
 		{
 			memcpy(lpFileRoot + m_lpSectionTable[i].PointerToRawData, m_lpSections[i] , m_lpSectionTable[i].SizeOfRawData);
 		}
+		if(!m_Overlay.empty())
+			memcpy(lpFileRoot + dwImageSize, m_Overlay.data(), m_Overlay.size());
 
 		dwError++;
 		hFile = CreateFile(fileName, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -594,11 +664,11 @@ DWORD PEImage::SaveFile(LPWSTR fileName)
 		// MapFileAndCheckSum would reopen the file by name, which fails on \\?\ long paths.
 		dwError++;
 		DWORD dwOldCheckSum;
-		if(CheckSumMappedFile(lpFileRoot, GetRawImageSize(), &dwOldCheckSum, &lpHeader->OptionalHeader.CheckSum) == NULL)
+		if(CheckSumMappedFile(lpFileRoot, dwFileSize, &dwOldCheckSum, &lpHeader->OptionalHeader.CheckSum) == NULL)
 			__leave;
 
 		dwError++;
-		if(!WriteFile(hFile, lpFileRoot, GetRawImageSize(), &dwWritten, NULL))
+		if(!WriteFile(hFile, lpFileRoot, dwFileSize, &dwWritten, NULL))
 			__leave;
 
 		// Success
@@ -684,7 +754,14 @@ BOOL PEImage::FindResourceDataSections(DWORD dwDirRva, int depth)
 		dwEntries * sizeof(IMAGE_RESOURCE_DIRECTORY_ENTRY));
 	if(lpEntry == NULL)
 		return FALSE;
-	MarkResourceSection(dwDirRva);
+	// Every part of the tree: keep its section uncompressed and remember where the tree ends
+	auto treePart = [&](DWORD dwRva, DWORD dwSize)
+	{
+		MarkResourceSection(dwRva);
+		if(dwRva + dwSize > m_ResourceTreeEnd)
+			m_ResourceTreeEnd = dwRva + dwSize;
+	};
+	treePart(dwDirRva, (DWORD)(sizeof(IMAGE_RESOURCE_DIRECTORY) + dwEntries * sizeof(IMAGE_RESOURCE_DIRECTORY_ENTRY)));
 
 	for(DWORD i = 0 ; i < dwEntries; i++)
 	{
@@ -695,7 +772,7 @@ BOOL PEImage::FindResourceDataSections(DWORD dwDirRva, int depth)
 			PWORD pLen = (PWORD)GetImagePtr(dwNameRva, sizeof(WORD));
 			if(pLen == NULL || GetImagePtr(dwNameRva + sizeof(WORD), *pLen * sizeof(WCHAR)) == NULL)
 				return FALSE;
-			MarkResourceSection(dwNameRva);
+			treePart(dwNameRva, (DWORD)(sizeof(WORD) + *pLen * sizeof(WCHAR)));
 		}
 
 		if(lpEntry[i].DataIsDirectory)
@@ -709,7 +786,7 @@ BOOL PEImage::FindResourceDataSections(DWORD dwDirRva, int depth)
 			PIMAGE_RESOURCE_DATA_ENTRY lpData = (PIMAGE_RESOURCE_DATA_ENTRY)GetImagePtr(dwDataEntryRva, sizeof(IMAGE_RESOURCE_DATA_ENTRY));
 			if(lpData == NULL)
 				return FALSE;
-			MarkResourceSection(dwDataEntryRva);
+			treePart(dwDataEntryRva, sizeof(IMAGE_RESOURCE_DATA_ENTRY));
 			// The data itself is not checked here (CompressResources does that before it copies anything):
 			// it may lie in the zero-filled part of a section, which is odd but not dangerous.
 			MarkResourceSection(lpData->OffsetToData);
@@ -904,14 +981,14 @@ LONGLONG PEImage::CompressPE(void)
 		{
 			// Uninitialised data (e.g. .bss): nothing on disk to compress, Windows zero-fills it.
 		}
+		else if(i >= 64)
+		{
+			// The stub gets the compressed sections as a 64-bit mask
+			wprintf(L"Skipping section %.8hs (only the first 64 sections can be compressed)\n", lpName);
+		}
 		else if(i != m_ResourceSection && (m_ResourceDataSections & (1LL << i)))
 		{
-			printf("Skipping section %.8s (holds resource data)\n", lpName);
-		}
-		else if(pSect->Misc.VirtualSize == 0)
-		{
-			// The stub decompresses into VirtualSize bytes: without it the section cannot be restored.
-			printf("Skipping section %.8s (no virtual size)\n", lpName);
+			wprintf(L"Skipping section %.8hs (holds resource data)\n", lpName);
 		}
 		else if(i != m_ResourceSection)
 		{
@@ -936,7 +1013,7 @@ LONGLONG PEImage::CompressPE(void)
 
 			if(lpPacked != NULL && FileAlign(cbOut) < pSect->SizeOfRawData)
 			{
-				printf("Compressed section %.8s from %08X bytes into %08X bytes\n", lpName,
+				wprintf(L"Compressed section %.8hs from %08X bytes into %08X bytes\n", lpName,
 					pSect->SizeOfRawData, FileAlign(cbOut));
 
 				PBYTE lpNewSection = new BYTE[FileAlign(cbOut)];
@@ -951,7 +1028,7 @@ LONGLONG PEImage::CompressPE(void)
 			}
 			else
 			{
-				printf("Section %.8s does not get smaller, stored as is\n", lpName);
+				wprintf(L"Section %.8hs does not get smaller, stored as is\n", lpName);
 			}
 			delete[] lpPacked;
 		}
@@ -1049,18 +1126,12 @@ DWORD PEImage::CompressResources(DWORD &dwResourceRva, DWORD &dwResourceSize, DW
 	dwRawDataStartRva = DWORDAlign(dwRawDataStartRva);
 	DWORD dwMetaDataSize = dwRawDataStartRva - dwResourceDirRva;
 
-	// The data entries are part of the metadata that is copied as is, with their new offsets. One that lies
-	// among the data would be overwritten.
-	for(int list = 0; list < 2; list++)
+	// The whole tree (directories, entries, names) is the metadata that is copied as is, the data entries with
+	// their new offsets. A part of it that lies among the data would be overwritten by the moved data.
+	if(m_ResourceTreeEnd > dwRawDataStartRva)
 	{
-		for(PIMAGE_RESOURCE_DATA_ENTRY e : list == 0 ? lpCompressEntries : lpUncompressEntries)
-		{
-			if((PBYTE)(e + 1) - lpResources > (ptrdiff_t)dwMetaDataSize)
-			{
-				wprintf(L"Unusual resource layout: resources are not compressed.\n");
-				return 0;
-			}
-		}
+		wprintf(L"Unusual resource layout: resources are not compressed.\n");
+		return 0;
 	}
 
 	// Copy the data of each entry into its buffer and remember where it goes. Read through the original
