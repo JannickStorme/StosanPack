@@ -45,6 +45,8 @@ private:
 	int m_ResourceSection;
 	// Bitmask of sections that hold resource data (these are never compressed)
 	LONGLONG m_ResourceDataSections;
+	// The resource tree points outside the file's data, or loops: resources are left alone
+	BOOL m_ResourcesDamaged;
 
 	// Export information
 	PIMAGE_EXPORT_DIRECTORY m_lpExportDirectory;
@@ -56,14 +58,14 @@ private:
 	PCHAR* m_lpExportNameStringArray;
 
 private:
-	void FindResourceDataSections(PIMAGE_RESOURCE_DIRECTORY lpDirectory, int depth);
+	BOOL FindResourceDataSections(DWORD dwDirRva, int depth);
+	void MarkResourceSection(DWORD dwRva);
 	int GetSectionIndex(DWORD dwRva);
 	void EnumResources(BOOL& bCompress, DWORD dwLevel, PIMAGE_RESOURCE_DIRECTORY lpDirectory,
 		std::vector<PIMAGE_RESOURCE_DATA_ENTRY>& compressEntries, std::vector<PIMAGE_RESOURCE_DATA_ENTRY>& uncompressEntries);
 
-	// Crypts a ansi string at the given Rva
+	// Obfuscates the ANSI string at the given Rva (the stub undoes it)
 	BOOL CryptString(DWORD dwRva);
-	BOOL WipeString(DWORD dwRva);
 	// Compresses a buffer into PACK_HEADER + LZMA stream (new[]), NULL on failure
 	PBYTE PackBuffer(PBYTE lpData, DWORD dwSize, BYTE flags, DWORD& dwOutSize);
 	DWORD DWORDAlign(DWORD dwValue);
@@ -85,8 +87,10 @@ public:
 	DWORD SectionAlign(DWORD dwValue);
 	// Converts value to a file aligned value
 	DWORD FileAlign(DWORD dwValue);
-	// Retrieve pointer to the data chunck specified by the given Rva
-	PBYTE GetImagePtr(DWORD dwRva);
+	// Pointer to cbSize bytes at the given Rva, NULL when they are not all in the file's data
+	PBYTE GetImagePtr(DWORD dwRva, size_t cbSize = 1);
+	// Pointer to the zero-terminated string at the given Rva, NULL when it does not end in the file's data
+	PCHAR GetImageString(DWORD dwRva);
 	// Return pointer to specified IMAGE_SECTIONHEADER
 	PIMAGE_SECTION_HEADER GetSection(int SectionNo);
 	// Removes all import information (FALSE: more DLLs than the stub supports, nothing changed)
@@ -100,8 +104,8 @@ public:
 	// Writes back the PEImage to disk
 	DWORD SaveFile(LPWSTR fileName);
 
-	// Reads the exports
-	DWORD ReadExports();
+	// Reads the exports; dwSize = size of the new .edata (0: none). FALSE when the tables are damaged
+	BOOL ReadExports(DWORD& dwSize);
 	void WriteExports( PBYTE lpExportStub , DWORD sectionRVA);
 
 };

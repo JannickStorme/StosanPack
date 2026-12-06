@@ -13,6 +13,7 @@ PEImage::PEImage(void)
 	m_lpSectionTable = NULL;
 	m_lpSections = NULL;
 	m_OverlaySize = 0;
+	m_ResourcesDamaged = FALSE;
 
 
 	m_lpExportDirectory = NULL;
@@ -212,8 +213,9 @@ DWORD PEImage::ParseFile(LPWSTR fileName)
 			}
 		}
 		m_ResourceDataSections = 0;
+		m_ResourcesDamaged = FALSE;
 		if(m_ResourceSection != -1)
-			FindResourceDataSections((PIMAGE_RESOURCE_DIRECTORY)GetImagePtr(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress), 0);
+			m_ResourcesDamaged = !FindResourceDataSections(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress, 0);
 
 		dwError = PARSE_OK;
 	}
@@ -229,73 +231,97 @@ DWORD PEImage::ParseFile(LPWSTR fileName)
 	return dwError;
 }
 
-DWORD PEImage::ReadExports()
+// Copy of a string with new[] (the destructor frees the export strings with delete[])
+static PCHAR CopyString(const char* lpString)
 {
-	size_t size = 0;
-	if(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress != 0)
+	size_t length = strlen(lpString) + 1;
+	PCHAR lpCopy = new CHAR[length];
+	memcpy(lpCopy, lpString, length);
+	return lpCopy;
+}
+
+// Reads the export directory and tables into memory (they are written again in .edata after packing).
+// dwSize receives the size of the new .edata, 0 when there are no exports. FALSE when the tables point
+// outside the file's data; then nothing has been read.
+BOOL PEImage::ReadExports(DWORD& dwSize)
+{
+	dwSize = 0;
+	DWORD dwExportRva = NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+	DWORD dwExportSize = NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
+	if(dwExportRva == 0)
+		return TRUE;
+
+	// Check everything before anything is allocated: the destructor expects all arrays to exist
+	PIMAGE_EXPORT_DIRECTORY lpDirectory = (PIMAGE_EXPORT_DIRECTORY)GetImagePtr(dwExportRva, sizeof(IMAGE_EXPORT_DIRECTORY));
+	if(lpDirectory == NULL)
+		return FALSE;
+	DWORD dwFunctions = lpDirectory->NumberOfFunctions;
+	DWORD dwNames = lpDirectory->NumberOfNames;
+	PCHAR pName = GetImageString(lpDirectory->Name);
+	// An empty table may have RVA 0: only look it up when it has entries
+	PDWORD pFunctionsTable = dwFunctions ? (PDWORD)GetImagePtr(lpDirectory->AddressOfFunctions, dwFunctions * sizeof(DWORD)) : NULL;
+	PWORD pOrdinalsTable = dwNames ? (PWORD)GetImagePtr(lpDirectory->AddressOfNameOrdinals, dwNames * sizeof(WORD)) : NULL;
+	PDWORD pNamesTable = dwNames ? (PDWORD)GetImagePtr(lpDirectory->AddressOfNames, dwNames * sizeof(DWORD)) : NULL;
+	if(pName == NULL || (dwFunctions && pFunctionsTable == NULL) || (dwNames && (pOrdinalsTable == NULL || pNamesTable == NULL)))
+		return FALSE;
+
+	// A function RVA inside the export directory is not code but a forwarder string ("OTHERDLL.Function")
+	auto isForwarder = [&](DWORD dwRva) { return dwRva >= dwExportRva && dwRva < dwExportRva + dwExportSize; };
+	for(DWORD i = 0; i < dwFunctions; i++)
 	{
-		// Parse the export structures
-		m_lpExportDirectory = new IMAGE_EXPORT_DIRECTORY;
-		memcpy(m_lpExportDirectory, GetImagePtr(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress), sizeof(IMAGE_EXPORT_DIRECTORY));
-		size = sizeof(IMAGE_EXPORT_DIRECTORY);
-		size += m_lpExportDirectory->NumberOfFunctions * sizeof(DWORD); // Function RVA array
-		size += m_lpExportDirectory->NumberOfNames * sizeof(DWORD); // Name RVA array
-		size += m_lpExportDirectory->NumberOfNames * sizeof(WORD); // Ordinal array
-
-		size_t sizeOfNameStrings = 0;
-
-		// Read the export dll-name
-		PCHAR pName = (PCHAR)GetImagePtr(m_lpExportDirectory->Name);
-		m_lpExportDllName = new CHAR[strlen(pName)+1];
-		strcpy_s(m_lpExportDllName, strlen(pName)+1, pName);
-		sizeOfNameStrings += strlen((char*)pName) + 1;
-
-		// Read function-address array and forwarded strings
-		m_lpExportFunctionRvaArray = new DWORD[m_lpExportDirectory->NumberOfFunctions];
-		m_lpExportForewardedStringArray = new PCHAR[m_lpExportDirectory->NumberOfFunctions];
-		PDWORD pFunctionsTable = (PDWORD)GetImagePtr(m_lpExportDirectory->AddressOfFunctions);
-		for(unsigned int i = 0 ; i < m_lpExportDirectory->NumberOfFunctions; i++)
-		{
-			m_lpExportFunctionRvaArray[i] = pFunctionsTable[i];
-
-			// Forwarded string?
-			if(m_lpExportFunctionRvaArray[i] >= NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress &&
-				m_lpExportFunctionRvaArray[i] <= (NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress  + 
-				NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size))
-			{
-				PCHAR lpForwarededString = (PCHAR)GetImagePtr(m_lpExportFunctionRvaArray[i]);
-				m_lpExportForewardedStringArray[i] = new CHAR[strlen(lpForwarededString)+1];
-				strcpy_s(m_lpExportForewardedStringArray[i], strlen(lpForwarededString)+1, lpForwarededString);
-				sizeOfNameStrings += strlen(lpForwarededString) + 1;
-			}
-			else
-				m_lpExportForewardedStringArray[i] = NULL;
-		}
-
-		// Read ordinal array
-		m_lpExportOrdinalsArray = new WORD[m_lpExportDirectory->NumberOfNames];
-		PWORD pOrdinalsTable = (PWORD)GetImagePtr(m_lpExportDirectory->AddressOfNameOrdinals);
-		for(UINT i = 0 ; i < m_lpExportDirectory->NumberOfNames; i++)
-			m_lpExportOrdinalsArray[i] = pOrdinalsTable[i];
-
-		// Read name-RVA's array
-		m_lpExportNamesArray = new DWORD[m_lpExportDirectory->NumberOfNames];
-		m_lpExportNameStringArray = new PCHAR[m_lpExportDirectory->NumberOfNames];
-
-		PDWORD pNamesTable = (PDWORD)GetImagePtr(m_lpExportDirectory->AddressOfNames);
-		for(UINT i = 0 ; i < m_lpExportDirectory->NumberOfNames; i++)
-		{
-			m_lpExportNamesArray[i] = pNamesTable[i];
-			PCHAR lpFunctionName = (PCHAR)GetImagePtr(m_lpExportNamesArray[i]);
-			sizeOfNameStrings += strlen(lpFunctionName) + 1;
-
-			m_lpExportNameStringArray[i] = new char[strlen(lpFunctionName)+1];
-			strcpy_s(m_lpExportNameStringArray[i], strlen(lpFunctionName)+1, lpFunctionName);
-		}
-
-		size += sizeOfNameStrings; // Name strings
+		if(isForwarder(pFunctionsTable[i]) && GetImageString(pFunctionsTable[i]) == NULL)
+			return FALSE;
 	}
-	return (DWORD)size;	// an export directory is far below 4 GB
+	for(DWORD i = 0; i < dwNames; i++)
+	{
+		if(GetImageString(pNamesTable[i]) == NULL)
+			return FALSE;
+	}
+
+	// Copy the export structures
+	m_lpExportDirectory = new IMAGE_EXPORT_DIRECTORY;
+	memcpy(m_lpExportDirectory, lpDirectory, sizeof(IMAGE_EXPORT_DIRECTORY));
+	size_t size = sizeof(IMAGE_EXPORT_DIRECTORY);
+	size += dwFunctions * sizeof(DWORD);	// Function RVA array
+	size += dwNames * sizeof(DWORD);		// Name RVA array
+	size += dwNames * sizeof(WORD);			// Ordinal array
+
+	// The export dll-name
+	m_lpExportDllName = CopyString(pName);
+	size += strlen(pName) + 1;
+
+	// Function-address array and forwarded strings
+	m_lpExportFunctionRvaArray = new DWORD[dwFunctions];
+	m_lpExportForewardedStringArray = new PCHAR[dwFunctions];
+	for(DWORD i = 0 ; i < dwFunctions; i++)
+	{
+		m_lpExportFunctionRvaArray[i] = pFunctionsTable[i];
+		m_lpExportForewardedStringArray[i] = NULL;
+		if(isForwarder(pFunctionsTable[i]))
+		{
+			PCHAR lpForwardedString = GetImageString(pFunctionsTable[i]);
+			m_lpExportForewardedStringArray[i] = CopyString(lpForwardedString);
+			size += strlen(lpForwardedString) + 1;
+		}
+	}
+
+	// Ordinal array
+	m_lpExportOrdinalsArray = new WORD[dwNames];
+	memcpy(m_lpExportOrdinalsArray, pOrdinalsTable, dwNames * sizeof(WORD));
+
+	// Name-RVA array and the names
+	m_lpExportNamesArray = new DWORD[dwNames];
+	m_lpExportNameStringArray = new PCHAR[dwNames];
+	for(DWORD i = 0 ; i < dwNames; i++)
+	{
+		m_lpExportNamesArray[i] = pNamesTable[i];
+		PCHAR lpFunctionName = GetImageString(pNamesTable[i]);
+		m_lpExportNameStringArray[i] = CopyString(lpFunctionName);
+		size += strlen(lpFunctionName) + 1;
+	}
+
+	dwSize = (DWORD)size;	// an export directory is far below 4 GB
+	return TRUE;
 }
 
 
@@ -597,19 +623,34 @@ PIMAGE_SECTION_HEADER PEImage::GetSection(int SectionNo)
 	return m_lpSectionTable+SectionNo;
 }
 
-// Retrieve pointer to the data chunck specified by the given Rva
-PBYTE PEImage::GetImagePtr(DWORD dwRva)
+// Pointer to cbSize bytes at the given Rva, or NULL when they do not all lie in the data read from the file.
+// RVAs come from the file itself, so a damaged file can point anywhere: every caller must handle NULL.
+// The zero-filled tail of a section (VirtualSize beyond SizeOfRawData) has no buffer behind it.
+PBYTE PEImage::GetImagePtr(DWORD dwRva, size_t cbSize)
 {
-	PBYTE lpData = NULL;
-	for(int i = 0 ; i < NtHeader.FileHeader.NumberOfSections; i++)
+	int i = GetSectionIndex(dwRva);
+	if(i < 0)
+		return NULL;
+	DWORD dwOffset = dwRva - m_lpSectionTable[i].VirtualAddress;
+	DWORD dwBufferSize = m_lpSectionTable[i].SizeOfRawData;
+	if(dwOffset > dwBufferSize || cbSize > dwBufferSize - dwOffset)
+		return NULL;
+	return m_lpSections[i] + dwOffset;
+}
+
+// Pointer to the zero-terminated ANSI string at the given Rva, or NULL when it does not end inside the section's data
+PCHAR PEImage::GetImageString(DWORD dwRva)
+{
+	int i = GetSectionIndex(dwRva);
+	if(i < 0)
+		return NULL;
+	DWORD dwOffset = dwRva - m_lpSectionTable[i].VirtualAddress;
+	for(DWORD o = dwOffset; o < m_lpSectionTable[i].SizeOfRawData; o++)
 	{
-		if(dwRva >= m_lpSectionTable[i].VirtualAddress && dwRva < m_lpSectionTable[i].VirtualAddress + m_lpSectionTable[i].Misc.VirtualSize)
-		{
-			lpData = m_lpSections[i] + (dwRva - m_lpSectionTable[i].VirtualAddress);
-			break;
-		}
+		if(m_lpSections[i][o] == 0)
+			return (PCHAR)(m_lpSections[i] + dwOffset);
 	}
-	return lpData;
+	return NULL;
 }
 
 // Index of the section that contains the given Rva, or -1
@@ -623,107 +664,143 @@ int PEImage::GetSectionIndex(DWORD dwRva)
 	return -1;
 }
 
-// Marks every section that holds resource data in m_ResourceDataSections. Windows reads some resources
-// (manifest, icons, version info) straight from the file, before the stub runs, so those sections must
-// stay uncompressed. Normally that is only the resource section, but protectors sometimes put resource
-// data in other sections.
-void PEImage::FindResourceDataSections(PIMAGE_RESOURCE_DIRECTORY lpDirectory, int depth)
+// Walks the resource tree and marks in m_ResourceDataSections every section that holds part of it.
+// Windows reads some resources (manifest, icons, version info) straight from the file, before the stub
+// runs, so those sections must stay uncompressed. Normally that is only the resource section, but
+// protectors sometimes put resource data in other sections.
+// Also checks the tree: FALSE when a directory, entry or name lies outside the file's data, or the tree is
+// deeper than it can be (a loop). EnumResources walks the same tree and relies on this check.
+BOOL PEImage::FindResourceDataSections(DWORD dwDirRva, int depth)
 {
-	if(lpDirectory == NULL || depth > 3)	// The tree is 3 levels deep (type/name/language): guards against loops
-		return;
+	if(depth > 3)	// The tree is 3 levels deep (type/name/language)
+		return FALSE;
 
-	PBYTE lpRoot = GetImagePtr(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress);
+	DWORD dwRoot = NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress;
+	PIMAGE_RESOURCE_DIRECTORY lpDirectory = (PIMAGE_RESOURCE_DIRECTORY)GetImagePtr(dwDirRva, sizeof(IMAGE_RESOURCE_DIRECTORY));
+	if(lpDirectory == NULL)
+		return FALSE;
 	DWORD dwEntries = lpDirectory->NumberOfIdEntries + lpDirectory->NumberOfNamedEntries;
-	PIMAGE_RESOURCE_DIRECTORY_ENTRY lpEntry = (PIMAGE_RESOURCE_DIRECTORY_ENTRY)(lpDirectory + 1);
+	PIMAGE_RESOURCE_DIRECTORY_ENTRY lpEntry = (PIMAGE_RESOURCE_DIRECTORY_ENTRY)GetImagePtr(dwDirRva + sizeof(IMAGE_RESOURCE_DIRECTORY),
+		dwEntries * sizeof(IMAGE_RESOURCE_DIRECTORY_ENTRY));
+	if(lpEntry == NULL)
+		return FALSE;
+	MarkResourceSection(dwDirRva);
 
 	for(DWORD i = 0 ; i < dwEntries; i++)
 	{
+		if(lpEntry[i].NameIsString)
+		{
+			// Length-prefixed UTF-16 string
+			DWORD dwNameRva = dwRoot + lpEntry[i].NameOffset;
+			PWORD pLen = (PWORD)GetImagePtr(dwNameRva, sizeof(WORD));
+			if(pLen == NULL || GetImagePtr(dwNameRva + sizeof(WORD), *pLen * sizeof(WCHAR)) == NULL)
+				return FALSE;
+			MarkResourceSection(dwNameRva);
+		}
+
 		if(lpEntry[i].DataIsDirectory)
-			FindResourceDataSections((PIMAGE_RESOURCE_DIRECTORY)(lpRoot + lpEntry[i].OffsetToDirectory), depth + 1);
+		{
+			if(!FindResourceDataSections(dwRoot + lpEntry[i].OffsetToDirectory, depth + 1))
+				return FALSE;
+		}
 		else
 		{
-			PIMAGE_RESOURCE_DATA_ENTRY lpData = (PIMAGE_RESOURCE_DATA_ENTRY)(lpRoot + lpEntry[i].OffsetToData);
-			int section = GetSectionIndex(lpData->OffsetToData);
-			if(section >= 0 && section < 64)
-				m_ResourceDataSections |= (1LL << section);
+			DWORD dwDataEntryRva = dwRoot + lpEntry[i].OffsetToData;
+			PIMAGE_RESOURCE_DATA_ENTRY lpData = (PIMAGE_RESOURCE_DATA_ENTRY)GetImagePtr(dwDataEntryRva, sizeof(IMAGE_RESOURCE_DATA_ENTRY));
+			if(lpData == NULL)
+				return FALSE;
+			MarkResourceSection(dwDataEntryRva);
+			// The data itself is not checked here (CompressResources does that before it copies anything):
+			// it may lie in the zero-filled part of a section, which is odd but not dangerous.
+			MarkResourceSection(lpData->OffsetToData);
 		}
 	}
+	return TRUE;
 }
 
-// Removes all import information but stores wiped info in Imports. FALSE: too many DLLs for the stub.
+// Marks the section that holds the given Rva in m_ResourceDataSections
+void PEImage::MarkResourceSection(DWORD dwRva)
+{
+	int section = GetSectionIndex(dwRva);
+	if(section >= 0 && section < 64)
+		m_ResourceDataSections |= (1LL << section);
+}
+
+// Removes all import information but stores wiped info in Imports, for the stub. The whole table is checked
+// first, so on FALSE (damaged, or more DLLs than the stub supports) nothing has changed.
 BOOL PEImage::WipeImports(void)
 {
-	PBYTE lpTables = NULL;
-
-	if(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress == 0)
+	DWORD dwImportRva = NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+	if(dwImportRva == 0)
 		return TRUE;
-	int counter = 0;
-	for(counter = 0; counter < IT_SIZE; counter++)
-	{
-		// Backup info
-		Imports[counter].DllNameRVA = 0;
-		Imports[counter].OrigFirstThunk = 0;
-		Imports[counter].FirstThunk = 0;
-	}
+	ZeroMemory(Imports, sizeof(Imports));
 
-	lpTables = GetImagePtr(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
-	if(lpTables != NULL)
+	auto descriptor = [&](int index)
 	{
-		// Count the DLLs first, before anything is wiped. Imports has room for IT_SIZE entries and the
-		// stub stops at the first empty one, so at most IT_SIZE - 1 DLLs fit.
-		int dllCount = 0;
-		for(PIMAGE_IMPORT_DESCRIPTOR d = (PIMAGE_IMPORT_DESCRIPTOR)lpTables; d->Name != 0; d++)
+		return (PIMAGE_IMPORT_DESCRIPTOR)GetImagePtr(dwImportRva + index * sizeof(IMAGE_IMPORT_DESCRIPTOR), sizeof(IMAGE_IMPORT_DESCRIPTOR));
+	};
+	auto thunk = [&](DWORD dwThunkTable, DWORD index)
+	{
+		return (PULONGLONG)GetImagePtr(dwThunkTable + index * sizeof(ULONGLONG), sizeof(ULONGLONG));
+	};
+
+	auto damaged = []()
+	{
+		wprintf(L"Error: the import table is damaged (it points outside the file's data).\n");
+		return FALSE;
+	};
+
+	// Pass 1: check every descriptor, thunk and name, and count the DLLs. Imports has room for IT_SIZE
+	// entries and the stub stops at the first empty one, so at most IT_SIZE - 1 DLLs fit.
+	int dllCount = 0;
+	for(;; dllCount++)
+	{
+		PIMAGE_IMPORT_DESCRIPTOR d = descriptor(dllCount);
+		if(d == NULL)
+			return damaged();
+		if(d->Name == 0)
+			break;	// end of the table
+		if(dllCount >= IT_SIZE - 1)
 		{
-			if(++dllCount > IT_SIZE - 1)
-			{
-				wprintf(L"Error: the file imports from more than %d DLLs, which is more than the loader supports.\n", IT_SIZE - 1);
-				return FALSE;
-			}
+			wprintf(L"Error: the file imports from more than %d DLLs, which is more than the loader supports.\n", IT_SIZE - 1);
+			return FALSE;
 		}
+		if(GetImageString(d->Name) == NULL)
+			return damaged();
 
-		PBYTE lpTablePtr = lpTables;
-		IMAGE_IMPORT_DESCRIPTOR tableEntry = {0};
-		memcpy(&tableEntry, lpTablePtr, sizeof(IMAGE_IMPORT_DESCRIPTOR));
-		counter = 0;
-		while(tableEntry.Name != 0)
+		DWORD dwThunkTable = d->OriginalFirstThunk != 0 ? d->OriginalFirstThunk : d->FirstThunk;
+		for(DWORD t = 0; ; t++)
 		{
-			DWORD dwThunkTable = tableEntry.OriginalFirstThunk == 0 ? tableEntry.FirstThunk : tableEntry.OriginalFirstThunk;
-			PLONGLONG pThunkTableEntry = (PLONGLONG)GetImagePtr(dwThunkTable);
-
-			// Backup info
-			Imports[counter].DllNameRVA = tableEntry.Name;
-			Imports[counter].OrigFirstThunk = tableEntry.OriginalFirstThunk;
-			Imports[counter].FirstThunk = tableEntry.FirstThunk;
-
-			while(pThunkTableEntry != NULL && *pThunkTableEntry != 0)
-			{
-				if(*pThunkTableEntry <= IMAGE_ORDINAL_FLAG64)
-				{
-					DWORD dwFuntionRva = (DWORD)*pThunkTableEntry;
-					dwFuntionRva += 2; // Skip hint
-					CryptString(dwFuntionRva);
-				}
-				pThunkTableEntry++;
-			}
-
-			CryptString(tableEntry.Name);
-
-			// Wipe directory entry
-			tableEntry.Characteristics = 0;
-			tableEntry.FirstThunk = 0;
-			tableEntry.ForwarderChain = 0;
-			tableEntry.Name = 0;
-			tableEntry.OriginalFirstThunk = 0;
-			tableEntry.TimeDateStamp = 0;
-			memcpy(lpTablePtr, &tableEntry, sizeof(IMAGE_IMPORT_DESCRIPTOR));
-
-			counter++;
-
-			// Fetch next directory import
-			lpTablePtr += sizeof(IMAGE_IMPORT_DESCRIPTOR);
-			memcpy(&tableEntry, lpTablePtr, sizeof(IMAGE_IMPORT_DESCRIPTOR));
+			PULONGLONG pThunk = thunk(dwThunkTable, t);
+			if(pThunk == NULL)
+				return damaged();
+			if(*pThunk == 0)
+				break;	// end of this DLL's list
+			// Imported by name: the thunk holds the RVA of a 2-byte hint followed by the name
+			if((*pThunk & IMAGE_ORDINAL_FLAG64) == 0 && GetImageString((DWORD)*pThunk + 2) == NULL)
+				return damaged();
 		}
 	}
+
+	// Pass 2: remember each DLL for the stub, obfuscate its strings and wipe its descriptor
+	for(int i = 0; i < dllCount; i++)
+	{
+		PIMAGE_IMPORT_DESCRIPTOR d = descriptor(i);
+		Imports[i].DllNameRVA = d->Name;
+		Imports[i].OrigFirstThunk = d->OriginalFirstThunk;
+		Imports[i].FirstThunk = d->FirstThunk;
+
+		DWORD dwThunkTable = d->OriginalFirstThunk != 0 ? d->OriginalFirstThunk : d->FirstThunk;
+		for(DWORD t = 0; *thunk(dwThunkTable, t) != 0; t++)
+		{
+			ULONGLONG qwThunk = *thunk(dwThunkTable, t);
+			if((qwThunk & IMAGE_ORDINAL_FLAG64) == 0)
+				CryptString((DWORD)qwThunk + 2);	// skip the hint
+		}
+		CryptString(d->Name);
+		ZeroMemory(d, sizeof(IMAGE_IMPORT_DESCRIPTOR));
+	}
+
 	NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = 0;
 	NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = 0;
 	NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT].VirtualAddress = 0;
@@ -731,46 +808,15 @@ BOOL PEImage::WipeImports(void)
 	return TRUE;
 }
 
-// Crypts a ansi string at the given Rva
+// Obfuscates the ANSI string at the given Rva (nibble rotate; the stub's CryptString undoes it)
 BOOL PEImage::CryptString(DWORD dwRva)
 {
-	BOOL bSuccess = FALSE;
-	__try
-	{
-		PBYTE lpString = GetImagePtr(dwRva);
-		while(*lpString != 0)
-		{
-			*lpString = _rotr8(*lpString, 4);
-			lpString++;
-		}
-		bSuccess = TRUE;
-	}
-	__except(EXCEPTION_EXECUTE_HANDLER)
-	{
-
-	}
-	return bSuccess;
-}
-
-// Wipes an ansi string at the given Rva
-BOOL PEImage::WipeString(DWORD dwRva)
-{
-	BOOL bSuccess = FALSE;
-	__try
-	{
-		PBYTE lpString = GetImagePtr(dwRva);
-		while(*lpString != 0)
-		{
-			*lpString = 0;
-			lpString++;
-		}
-		bSuccess = TRUE;
-	}
-	__except(EXCEPTION_EXECUTE_HANDLER)
-	{
-
-	}
-	return bSuccess;
+	PCHAR lpString = GetImageString(dwRva);
+	if(lpString == NULL)
+		return FALSE;
+	for(; *lpString != 0; lpString++)
+		*lpString = (CHAR)_rotr8((BYTE)*lpString, 4);
+	return TRUE;
 }
 
 
@@ -928,6 +974,12 @@ DWORD PEImage::CompressResources(DWORD &dwResourceRva, DWORD &dwResourceSize, DW
 	if(m_ResourceSection == -1)
 		return 0;
 
+	if(m_ResourcesDamaged)
+	{
+		wprintf(L"The resource directory is damaged: resources are not compressed.\n");
+		return 0;
+	}
+
 	// Resource data spread over several sections is not supported here: leave it as is.
 	if(m_ResourceDataSections & ~(1LL << m_ResourceSection))
 	{
@@ -1082,6 +1134,9 @@ DWORD PEImage::CompressResources(DWORD &dwResourceRva, DWORD &dwResourceSize, DW
 }
 
 
+// Sorts the data entries into the ones to compress and the ones to keep readable. The tree was checked by
+// FindResourceDataSections (every directory, entry and name lies in the file's data, no loops), and the
+// sections that hold it are never compressed, so the pointers below are valid.
 void PEImage::EnumResources(BOOL& bCompress, DWORD dwLevel, PIMAGE_RESOURCE_DIRECTORY lpDirectory,
 	std::vector<PIMAGE_RESOURCE_DATA_ENTRY>& compressEntries, std::vector<PIMAGE_RESOURCE_DATA_ENTRY>& uncompressEntries)
 {

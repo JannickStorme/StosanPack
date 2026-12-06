@@ -256,7 +256,13 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 		IMAGE_TLS_DIRECTORY64 tlsOriginalDir = {0};
 		if(pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress != 0)
 		{
-			PIMAGE_TLS_DIRECTORY64 dir = (PIMAGE_TLS_DIRECTORY64)pImg->GetImagePtr(pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress);
+			PIMAGE_TLS_DIRECTORY64 dir = (PIMAGE_TLS_DIRECTORY64)pImg->GetImagePtr(pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress, sizeof(IMAGE_TLS_DIRECTORY64));
+			if(dir == NULL)
+			{
+				wprintf(L"Error: the TLS directory is damaged (it points outside the file's data).\n");
+				delete pImg;
+				return 1;
+			}
 			memcpy(&tlsOriginalDir, dir, sizeof(tlsOriginalDir));
 		}
 		goStubSet(STUB_SET_TLS, (LONGLONG)&tlsOriginalDir, 0, 0);
@@ -265,7 +271,13 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 		//
 		// Parse the exports directory and tables
 		//
-		DWORD exportsSize = pImg->ReadExports();
+		DWORD exportsSize = 0;
+		if(!pImg->ReadExports(exportsSize))
+		{
+			wprintf(L"Error: the export table is damaged (it points outside the file's data).\n");
+			delete pImg;
+			return 1;
+		}
 
 		//
 		// Compress PE sections
