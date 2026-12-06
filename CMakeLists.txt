@@ -16,8 +16,17 @@ if(MSVC)
 endif()
 
 # --- FASM: assemble the loader stub into a COFF object, linked into the engine ---
-set(FASM_EXE "D:/fasmw/FASM.EXE" CACHE FILEPATH "Path to the FASM command-line assembler")
-set(FASM_INCLUDE "D:/fasmw/INCLUDE" CACHE PATH "FASM INCLUDE dir that holds win64a.inc")
+# FASM is looked up on PATH; its INCLUDE dir is taken from next to FASM.EXE.
+# Override either with -DFASM_EXE=... / -DFASM_INCLUDE=...
+find_program(FASM_EXE NAMES fasm DOC "Path to the FASM command-line assembler")
+if(NOT FASM_EXE)
+    message(FATAL_ERROR "FASM not found. Put the FASM folder on PATH or pass -DFASM_EXE=<path to FASM.EXE>.")
+endif()
+cmake_path(GET FASM_EXE PARENT_PATH FASM_DIR)
+set(FASM_INCLUDE "${FASM_DIR}/INCLUDE" CACHE PATH "FASM INCLUDE dir that holds win64a.inc")
+if(NOT EXISTS "${FASM_INCLUDE}/win64a.inc")
+    message(FATAL_ERROR "win64a.inc not found in ${FASM_INCLUDE}. Pass -DFASM_INCLUDE=<FASM INCLUDE dir>.")
+endif()
 
 set(STUB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/engine/stub)
 set(STUB_OBJ ${CMAKE_CURRENT_BINARY_DIR}/LoaderStub.obj)

@@ -15,7 +15,7 @@ original program. No anti-debugging or anti-reverse-engineering: just compressio
 
 ## Build
 
-Needs the MSVC toolchain and **FASM** (set `FASM_EXE` / `FASM_INCLUDE` if not at `D:\fasmw`).
+Needs the MSVC toolchain and **FASM** on `PATH` (or set `FASM_EXE` / `FASM_INCLUDE`).
 
 ```powershell
 cmake -S . -B build
