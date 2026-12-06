@@ -1,5 +1,8 @@
 #pragma once
 
+#include <windows.h>
+#include <vector>
+
 #define IT_SIZE                 0x60
 
 struct IMPORT_RVA_INFO
@@ -23,7 +26,6 @@ private:
 	// File Size without overlay 
 	int m_FileSize;
 	PIMAGE_SECTION_HEADER m_lpSectionTable;
-	TCHAR m_FileName[MAX_PATH];
 
 	// Raw data of sections
 	PBYTE* m_lpSections;
@@ -43,8 +45,8 @@ private:
 private:
 	void FindResourceDataSections(PIMAGE_RESOURCE_DIRECTORY lpDirectory, int depth);
 	int GetSectionIndex(DWORD dwRva);
-	BOOL EnumResources(BOOL& bCompress, DWORD dwLevel, PIMAGE_RESOURCE_DIRECTORY lpDirectory, DWORD &dwCompressEntries, PIMAGE_RESOURCE_DATA_ENTRY *lpCompressEntries,
-		DWORD &dwUnCompressEntries, PIMAGE_RESOURCE_DATA_ENTRY *lpUncompressEntries);
+	void EnumResources(BOOL& bCompress, DWORD dwLevel, PIMAGE_RESOURCE_DIRECTORY lpDirectory,
+		std::vector<PIMAGE_RESOURCE_DATA_ENTRY>& compressEntries, std::vector<PIMAGE_RESOURCE_DATA_ENTRY>& uncompressEntries);
 
 	// Crypts a ansi string at the given Rva
 	BOOL CryptString(DWORD dwRva);
@@ -57,7 +59,7 @@ private:
 
 public:
 	// Parse a PE-Image (x64)
-	DWORD ParseFile(LPTSTR fileName);
+	DWORD ParseFile(LPWSTR fileName);
 	// Appends a new section at the end of the PEImage
 	DWORD AppendSection(PIMAGE_SECTION_HEADER pSection, PBYTE lpData);
 	// Converts an Rva to an offset
@@ -77,14 +79,14 @@ public:
 	// Compresses the PE sections
 	LONGLONG CompressPE(void);
 	// Compresses Resource entries
-	DWORD CompressResources(DWORD dwOptions, DWORD &dwResourceRva, DWORD &dwResourceSize, DWORD &dwResourceSizeCompressed);
+	DWORD CompressResources(DWORD &dwResourceRva, DWORD &dwResourceSize, DWORD &dwResourceSizeCompressed);
 	// Rebuilds header information from the section tables
 	VOID ValidateHeader(void);
 	// Writes back the PEImage to disk
-	DWORD SaveFile(LPTSTR fileName);
+	DWORD SaveFile(LPWSTR fileName);
 
 	// Reads the exports
-	size_t ReadExports();
+	DWORD ReadExports();
 	void WriteExports( PBYTE lpExportStub , DWORD sectionRVA);
 
 };

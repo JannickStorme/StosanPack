@@ -1,4 +1,11 @@
-#include "StdAfx.h"
+#include "PEImage.h"
+#include "LoaderStub.h"
+#include "LzmaEnc.h"
+#include <imagehlp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <new>
+#include <string>
 
 PEImage::PEImage(void)
 	: m_lpSections(NULL)
@@ -74,7 +81,7 @@ PEImage::~PEImage(void)
 
 
 // Parse a PE-Image (x64)
-DWORD PEImage::ParseFile(LPTSTR fileName)
+DWORD PEImage::ParseFile(LPWSTR fileName)
 {
 	HANDLE hFile = INVALID_HANDLE_VALUE;
 	HANDLE hMap = NULL;
@@ -162,7 +169,6 @@ DWORD PEImage::ParseFile(LPTSTR fileName)
 			FindResourceDataSections((PIMAGE_RESOURCE_DIRECTORY)GetImagePtr(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress), 0);
 
 		dwError = 0;
-		memcpy(m_FileName, fileName, sizeof(TCHAR) * (lstrlen(fileName)+1));
 	}
 	__finally
 	{
@@ -176,7 +182,7 @@ DWORD PEImage::ParseFile(LPTSTR fileName)
 	return dwError;
 }
 
-size_t PEImage::ReadExports()
+DWORD PEImage::ReadExports()
 {
 	size_t size = 0;
 	if(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress != 0)
@@ -242,7 +248,7 @@ size_t PEImage::ReadExports()
 
 		size += sizeOfNameStrings; // Name strings
 	}
-	return size;
+	return (DWORD)size;	// an export directory is far below 4 GB
 }
 
 
@@ -322,7 +328,6 @@ void PEImage::WriteExports( PBYTE lpExportStub , DWORD sectionRVA)
 // Appends a new section at the end of the PEImage
 DWORD PEImage::AppendSection(PIMAGE_SECTION_HEADER pNewSect, PBYTE lpSectData)
 {
-	int i = 0;
 	PBYTE lpTemp = NULL;
 
 	// Create 2 new arrays that will hold pointers to our sections.
@@ -439,7 +444,6 @@ DWORD PEImage::GetRawImageSize()
 // Rebuilds header information from the section table
 void PEImage::ValidateHeader(void)
 {
-	int i = 0;
 	DosHeader.e_lfanew = sizeof(DosHeader); // We don't need the 16bit dos stub
 	NtHeader.OptionalHeader.SizeOfHeaders = GetHeaderSize(); 
 	NtHeader.OptionalHeader.SizeOfImage = SectionAlign(NtHeader.OptionalHeader.SizeOfHeaders); 
@@ -473,10 +477,9 @@ void PEImage::ValidateHeader(void)
 }
 
 // Writes back the PEImage to disk
-DWORD PEImage::SaveFile(LPTSTR fileName)
+DWORD PEImage::SaveFile(LPWSTR fileName)
 {
 	HANDLE hFile = INVALID_HANDLE_VALUE;
-	HANDLE hMap = NULL;
 	PBYTE lpFileRoot = NULL;
 	PBYTE lpFile = NULL;
 	PIMAGE_NT_HEADERS64 lpHeader = NULL;
@@ -510,7 +513,7 @@ DWORD PEImage::SaveFile(LPTSTR fileName)
 		}
 
 		dwError++;
-		hFile = CreateFile(fileName, GENERIC_WRITE | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+		hFile = CreateFile(fileName, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 		if(hFile==INVALID_HANDLE_VALUE)
 			__leave;
 
@@ -869,7 +872,7 @@ LONGLONG PEImage::CompressPE(void)
 // Level 1  = Type
 // Level 2 = ID
 // Level 3 = Language
-DWORD PEImage::CompressResources(DWORD dwOptions, DWORD &dwResourceRva, DWORD &dwResourceSize, DWORD &dwResourceSizeCompressed)
+DWORD PEImage::CompressResources(DWORD &dwResourceRva, DWORD &dwResourceSize, DWORD &dwResourceSizeCompressed)
 {
 	if(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress == 0)
 		return 0;
@@ -887,10 +890,8 @@ DWORD PEImage::CompressResources(DWORD dwOptions, DWORD &dwResourceRva, DWORD &d
 	PBYTE lpResources = GetImagePtr(NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress);
 	PIMAGE_RESOURCE_DIRECTORY lpDirectory = (PIMAGE_RESOURCE_DIRECTORY)lpResources;
 
-	DWORD dwCompressEntries = 0;
-	PIMAGE_RESOURCE_DATA_ENTRY lpCompressEntries[1000] = {0}; //TODO ->Dynamic Arrays
-	DWORD dwUnCompressEntries = 0;
-	PIMAGE_RESOURCE_DATA_ENTRY lpUncompressEntries[1000] = {0}; //TODO ->Dynamic Arrays
+	std::vector<PIMAGE_RESOURCE_DATA_ENTRY> lpCompressEntries;
+	std::vector<PIMAGE_RESOURCE_DATA_ENTRY> lpUncompressEntries;
 
 
 	//
@@ -909,7 +910,9 @@ DWORD PEImage::CompressResources(DWORD dwOptions, DWORD &dwResourceRva, DWORD &d
 	//
 
 	BOOL bCompress = TRUE;
-	EnumResources(bCompress, 0, lpDirectory, dwCompressEntries, lpCompressEntries, dwUnCompressEntries, lpUncompressEntries);
+	EnumResources(bCompress, 0, lpDirectory, lpCompressEntries, lpUncompressEntries);
+	DWORD dwCompressEntries = (DWORD)lpCompressEntries.size();
+	DWORD dwUnCompressEntries = (DWORD)lpUncompressEntries.size();
 
 	DWORD dwRawDataStartRva = 0xFFFFFFFF;
 	DWORD dwCompressableSize = 0;
@@ -939,7 +942,9 @@ DWORD PEImage::CompressResources(DWORD dwOptions, DWORD &dwResourceRva, DWORD &d
 	//DWORD dwMetaDataSizeAligned = dwMetaDataSize + dwMetaDataSize % 4;
 
 	// Create new buffer for UNCOMPRESSABLE data and copy all data to buffer
-	PBYTE lpUnCompressableData = new BYTE[dwUncompressableSize];
+	// () zero-fills: the DWORD alignment gaps between entries must not hold leftover heap memory
+	// (that ended up in the compressed data and made the output differ from run to run)
+	PBYTE lpUnCompressableData = new BYTE[dwUncompressableSize]();
 	DWORD dwOffset = 0;
 	for(unsigned int i = 0 ; i < dwUnCompressEntries; i++)
 	{
@@ -953,7 +958,7 @@ DWORD PEImage::CompressResources(DWORD dwOptions, DWORD &dwResourceRva, DWORD &d
 	}	
 
 	// Create new buffer for COMPRESSABLE data and copy all data to buffer.
-	PBYTE lpCompressableData = new BYTE[dwCompressableSize];
+	PBYTE lpCompressableData = new BYTE[dwCompressableSize]();
 	dwOffset = 0;
 	for(unsigned int i = 0 ; i < dwCompressEntries; i++)
 	{
@@ -1004,9 +1009,8 @@ DWORD PEImage::CompressResources(DWORD dwOptions, DWORD &dwResourceRva, DWORD &d
 }
 
 
-BOOL PEImage::EnumResources(BOOL& bCompress, DWORD dwLevel, PIMAGE_RESOURCE_DIRECTORY lpDirectory, 
-	DWORD &dwCompressEntries, PIMAGE_RESOURCE_DATA_ENTRY *lpCompressEntries,
-	DWORD &dwUnCompressEntries, PIMAGE_RESOURCE_DATA_ENTRY *lpUncompressEntries)
+void PEImage::EnumResources(BOOL& bCompress, DWORD dwLevel, PIMAGE_RESOURCE_DIRECTORY lpDirectory,
+	std::vector<PIMAGE_RESOURCE_DATA_ENTRY>& compressEntries, std::vector<PIMAGE_RESOURCE_DATA_ENTRY>& uncompressEntries)
 {
 	DWORD dwEntries = lpDirectory->NumberOfIdEntries + lpDirectory->NumberOfNamedEntries;
 	PIMAGE_RESOURCE_DIRECTORY_ENTRY lpEntry = (PIMAGE_RESOURCE_DIRECTORY_ENTRY)(lpDirectory + 1);
@@ -1023,15 +1027,9 @@ BOOL PEImage::EnumResources(BOOL& bCompress, DWORD dwLevel, PIMAGE_RESOURCE_DIRE
 			{
 				DWORD dwNameRva = NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress + lpEntry->NameOffset;
 				PWORD pLen = (PWORD)GetImagePtr(dwNameRva);
-				WORD len = *pLen;
-				PWCHAR lpName = new WCHAR[len+1];
-				ZeroMemory(lpName, (len+1)*2);
-				memcpy(lpName, (PWCHAR)(pLen+1), len*2);
-				if(wcscmp(lpName, L"REGISTRY")==0)
+				std::wstring name((const wchar_t*)(pLen + 1), *pLen);	// length-prefixed, not null-terminated
+				if(name == L"REGISTRY" || name == L"TYPELIB")
 					bCompress = FALSE;
-				else if(wcscmp(lpName, L"TYPELIB")==0)
-					bCompress = FALSE;
-				delete lpName;
 			}
 			else
 			{
@@ -1050,7 +1048,7 @@ BOOL PEImage::EnumResources(BOOL& bCompress, DWORD dwLevel, PIMAGE_RESOURCE_DIRE
 		{
 			DWORD dwSubDirRVA = NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress + lpEntry->OffsetToDirectory;
 			PIMAGE_RESOURCE_DIRECTORY lpSubDirectory = (PIMAGE_RESOURCE_DIRECTORY)GetImagePtr(dwSubDirRVA);
-			EnumResources(bCompress, dwLevel+1, lpSubDirectory, dwCompressEntries, lpCompressEntries, dwUnCompressEntries, lpUncompressEntries);
+			EnumResources(bCompress, dwLevel+1, lpSubDirectory, compressEntries, uncompressEntries);
 		}
 		else
 		{
@@ -1058,12 +1056,11 @@ BOOL PEImage::EnumResources(BOOL& bCompress, DWORD dwLevel, PIMAGE_RESOURCE_DIRE
 			PIMAGE_RESOURCE_DATA_ENTRY lpData = (PIMAGE_RESOURCE_DATA_ENTRY)GetImagePtr(dwDataRva);
 
 			if(bCompress)
-				lpCompressEntries[dwCompressEntries++] = lpData;
+				compressEntries.push_back(lpData);
 			else
-				lpUncompressEntries[dwUnCompressEntries++] = lpData;
+				uncompressEntries.push_back(lpData);
 		}
 		lpEntry++;
 	}
-	return TRUE;
 }
 

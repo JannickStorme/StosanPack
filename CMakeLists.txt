@@ -10,6 +10,11 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Our own C++ code builds warning-free at /W4. The LZMA SDK (C) keeps the default level.
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/W4>)
+endif()
+
 # --- FASM: assemble the loader stub into a COFF object, linked into the engine ---
 set(FASM_EXE "D:/fasmw/FASM.EXE" CACHE FILEPATH "Path to the FASM command-line assembler")
 set(FASM_INCLUDE "D:/fasmw/INCLUDE" CACHE PATH "FASM INCLUDE dir that holds win64a.inc")
@@ -31,7 +36,6 @@ add_custom_command(
 add_executable(packengine
     engine/PackEngine.cpp
     engine/PEImage.cpp
-    engine/stdafx.cpp
     # LZMA encoder (LZMA SDK, public domain). The decoder lives in the stub (FASM).
     engine/lzma/LzmaEnc.c
     engine/lzma/LzFind.c
@@ -46,8 +50,9 @@ target_include_directories(packengine PRIVATE
     engine/lzma
 )
 
-# Z7_ST: single-threaded LZMA encoder (no multithreaded match finder).
-target_compile_definitions(packengine PRIVATE _UNICODE UNICODE Z7_ST)
+# UNICODE: wide-character Win32 APIs. _WIN32_WINNT 0x0A00: needs Windows 10 or later to run the packer itself
+# (packed programs do not depend on it). Z7_ST: single-threaded LZMA encoder (no multithreaded match finder).
+target_compile_definitions(packengine PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 Z7_ST)
 
 # MapFileAndCheckSum (PEImage::SaveFile) lives in imagehlp.
 target_link_libraries(packengine PRIVATE imagehlp)

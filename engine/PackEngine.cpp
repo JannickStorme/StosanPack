@@ -1,13 +1,16 @@
-// PackEngine.cpp : Defines the entry point for the console application.
-//
-#include "stdafx.h"
+// PackEngine.cpp : command line and ProtectFile, which drives the packing.
+#include "PEImage.h"
+#include "LoaderStub.h"
+#include <conio.h>
+#include <stdio.h>
+#include <string>
 #define OPTION_COMPRESS					0x00000001
 #define OPTION_COMPRESS_RESOURCES		0x00000002
 
 //
 // Prototypes
 //
-int ProtectFile(LPTSTR lpFile, LPTSTR lpOutFile, DWORD dwOptions);
+int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions);
 
 // Exit codes
 #define EXIT_OK							0
@@ -24,6 +27,18 @@ static std::wstring DefaultOutputName(const std::wstring& input)
 	return input.substr(0, dot) + L"_packed" + input.substr(dot);
 }
 
+// Absolute form of a path (any length: GetFullPathName first tells how big the buffer must be)
+static std::wstring FullPath(const std::wstring& path)
+{
+	DWORD size = GetFullPathName(path.c_str(), 0, NULL, NULL);
+	if(size == 0)
+		return path;
+	std::wstring full(size, L'\0');
+	DWORD length = GetFullPathName(path.c_str(), size, &full[0], NULL);
+	full.resize(length < size ? length : 0);
+	return full;
+}
+
 // True when this process is alone on its console, i.e. it was started from Explorer (a file dropped on the
 // exe) instead of from a command prompt. Then the window would close before the output can be read.
 static bool OwnsConsole()
@@ -34,25 +49,25 @@ static bool OwnsConsole()
 
 static void PrintUsage()
 {
-	_tprintf(_T("USAGE: packengine <InputFile> [OutputFile] [Options]\n\n"));
-	_tprintf(_T("  Packs an x64 executable or DLL. Without OutputFile the result is <InputFile>_packed.<ext>\n"));
-	_tprintf(_T("  next to the input. In Explorer you can simply drop a file on packengine.exe.\n\n"));
-	_tprintf(_T("Options:\n"));
-	_tprintf(_T("  -SkipResources  Do not compress resources. By default they are compressed, except what\n"));
-	_tprintf(_T("                  Windows reads from the file itself (icons, manifest, version info,\n"));
-	_tprintf(_T("                  message tables). Use it for a DLL that other programs load as data\n"));
-	_tprintf(_T("                  (e.g. a language DLL).\n"));
-	_tprintf(_T("  --help          Show this help (also -h, -?, /?).\n\n"));
-	_tprintf(_T("Exit codes: 0 = packed, 1 = packing failed, 2 = bad command line.\n"));
+	wprintf(L"USAGE: packengine <InputFile> [OutputFile] [Options]\n\n");
+	wprintf(L"  Packs an x64 executable or DLL. Without OutputFile the result is <InputFile>_packed.<ext>\n");
+	wprintf(L"  next to the input. In Explorer you can simply drop a file on packengine.exe.\n\n");
+	wprintf(L"Options:\n");
+	wprintf(L"  -SkipResources  Do not compress resources. By default they are compressed, except what\n");
+	wprintf(L"                  Windows reads from the file itself (icons, manifest, version info,\n");
+	wprintf(L"                  message tables). Use it for a DLL that other programs load as data\n");
+	wprintf(L"                  (e.g. a language DLL).\n");
+	wprintf(L"  --help          Show this help (also -h, -?, /?).\n\n");
+	wprintf(L"Exit codes: 0 = packed, 1 = packing failed, 2 = bad command line.\n");
 }
 
-static bool IsHelpSwitch(LPCTSTR arg)
+static bool IsHelpSwitch(LPCWSTR arg)
 {
-	return !lstrcmpi(arg, TEXT("--help")) || !lstrcmpi(arg, TEXT("-h")) ||
-		!lstrcmp(arg, TEXT("-?")) || !lstrcmp(arg, TEXT("/?"));
+	return !lstrcmpi(arg, L"--help") || !lstrcmpi(arg, L"-h") ||
+		!lstrcmp(arg, L"-?") || !lstrcmp(arg, L"/?");
 }
 
-static int Run(int argc, _TCHAR* argv[])
+static int Run(int argc, wchar_t* argv[])
 {
 	for(int i = 1 ; i < argc; i++)
 	{
@@ -73,13 +88,13 @@ static int Run(int argc, _TCHAR* argv[])
 	DWORD dwOptions = OPTION_COMPRESS | OPTION_COMPRESS_RESOURCES;
 	for(int i = 2 ; i < argc; i++)
 	{
-		if(! lstrcmpi(argv[i], TEXT("-SkipResources")))
+		if(! lstrcmpi(argv[i], L"-SkipResources"))
 			dwOptions &= ~OPTION_COMPRESS_RESOURCES;
 		else if(argv[i][0] != '-' && destination.empty())
 			destination = argv[i];
 		else
 		{
-			_tprintf(_T("Invalid argument: %s\n"), argv[i]);
+			wprintf(L"Invalid argument: %s\n", argv[i]);
 			return EXIT_USAGE;
 		}
 	}
@@ -87,32 +102,29 @@ static int Run(int argc, _TCHAR* argv[])
 		destination = DefaultOutputName(source);
 
 	// The input is still open while packing, so it cannot be overwritten
-	TCHAR fullSource[MAX_PATH], fullDestination[MAX_PATH];
-	GetFullPathName(source.c_str(), MAX_PATH, fullSource, NULL);
-	GetFullPathName(destination.c_str(), MAX_PATH, fullDestination, NULL);
-	if(_tcsicmp(fullSource, fullDestination) == 0)
+	if(_wcsicmp(FullPath(source).c_str(), FullPath(destination).c_str()) == 0)
 	{
-		_tprintf(_T("Output file must differ from the input file.\n"));
+		wprintf(L"Output file must differ from the input file.\n");
 		return EXIT_USAGE;
 	}
 
 	return ProtectFile(&source[0], &destination[0], dwOptions) == 0 ? EXIT_OK : EXIT_FAILED;
 }
 
-int _tmain(int argc, _TCHAR* argv[])
+int wmain(int argc, wchar_t* argv[])
 {
-	_tprintf(TEXT("\nStosanPack - x64 compression packer\n\n"));
+	wprintf(L"\nStosanPack - x64 compression packer\n\n");
 	int result = Run(argc, argv);
 	if(OwnsConsole())
 	{
-		_tprintf(TEXT("\nPress any key to close..."));
+		wprintf(L"\nPress any key to close...");
 		_getch();
 	}
 	return result;
 }
 
 
-int ProtectFile(LPTSTR lpFile, LPTSTR lpOutFile, DWORD dwOptions)
+int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 {
 	PEImage* pImg = NULL;
 	PBYTE lpStub = NULL;
@@ -125,20 +137,19 @@ int ProtectFile(LPTSTR lpFile, LPTSTR lpOutFile, DWORD dwOptions)
 	try
 	{	
 		pImg = new PEImage();
-		_tprintf(TEXT("Parsing PE File: "));
-		_tprintf(lpFile);
-		_tprintf(TEXT("\n"));
+		wprintf(L"Parsing PE File: ");
+		wprintf(lpFile);
+		wprintf(L"\n");
 
 		dwParseStatus = pImg->ParseFile(lpFile);
 		if(dwParseStatus != 0)
 		{
-			_tprintf(TEXT("Invalid PE file.\n"));
+			wprintf(L"Invalid PE file.\n");
 			delete pImg;
 			return 1;
 		}
 		
 		PIMAGE_SECTION_HEADER pLastSection = 0;
-		DWORD dwOld = 0;
 		lpStubAddress = (PBYTE)goStubGet(STUB_GET_STUBADDRESS);	/*StubAddress*/
 		dwStubSize = (DWORD)goStubGet(STUB_GET_STUBSIZE);		/*StubSize*/
 
@@ -160,7 +171,7 @@ int ProtectFile(LPTSTR lpFile, LPTSTR lpOutFile, DWORD dwOptions)
 		//
 		// Imports
 		//
-		_tprintf(TEXT("Clearing imports...\n"));
+		wprintf(L"Clearing imports...\n");
 		pImg->WipeImports();
 		goStubSet(STUB_SET_IMPORTS, (LONGLONG)&pImg->Imports,0,0);
 
@@ -179,12 +190,12 @@ int ProtectFile(LPTSTR lpFile, LPTSTR lpOutFile, DWORD dwOptions)
 		//
 		// Parse the exports directory and tables
 		//
-		size_t exportsSize = pImg->ReadExports();
+		DWORD exportsSize = pImg->ReadExports();
 
 		//
 		// Compress PE sections
 		//
-		_tprintf(TEXT("Compressing sections...\n"));
+		wprintf(L"Compressing sections...\n");
 		LONGLONG sections = pImg->CompressPE();
 		goStubSet(STUB_SET_COMPRESSED_SECTIONS, sections, 0, 0); // Preserve which sections are compressed
 
@@ -198,15 +209,15 @@ int ProtectFile(LPTSTR lpFile, LPTSTR lpOutFile, DWORD dwOptions)
 		// never runs: other programs load it as data, so its resources must stay as they are.
 		bool bIsDll = (pImg->NtHeader.FileHeader.Characteristics & IMAGE_FILE_DLL) != 0;
 		if((dwOptions & OPTION_COMPRESS_RESOURCES) == 0)
-			_tprintf(TEXT("Resources not compressed (-SkipResources).\n"));
+			wprintf(L"Resources not compressed (-SkipResources).\n");
 		else if(bIsDll && pImg->NtHeader.OptionalHeader.AddressOfEntryPoint == 0)
-			_tprintf(TEXT("Resources not compressed: resource-only DLL (no entry point), it is loaded as data.\n"));
+			wprintf(L"Resources not compressed: resource-only DLL (no entry point), it is loaded as data.\n");
 		else
 		{
-			_tprintf(TEXT("Compressing resources...\n"));
-			pImg->CompressResources(0, dwResourceRva, dwResourceSize, dwResourceSizeCompressed);
+			wprintf(L"Compressing resources...\n");
+			pImg->CompressResources(dwResourceRva, dwResourceSize, dwResourceSizeCompressed);
 			if(bIsDll && dwResourceRva != 0)
-				_tprintf(TEXT("Note: if other programs load this DLL as data (e.g. a language DLL), pack it with -SkipResources.\n"));
+				wprintf(L"Note: if other programs load this DLL as data (e.g. a language DLL), pack it with -SkipResources.\n");
 		}
 		goStubSet(STUB_SET_RESOURCES, dwResourceRva, dwResourceSize, dwResourceSizeCompressed);
 
@@ -233,7 +244,7 @@ int ProtectFile(LPTSTR lpFile, LPTSTR lpOutFile, DWORD dwOptions)
 		//
 		// Add new section
 		//
-		_tprintf(TEXT("Appending new section...\n"));
+		wprintf(L"Appending new section...\n");
 		IMAGE_SECTION_HEADER loader = {0};
 		loader.Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
 		memcpy(loader.Name, ".ldata", 6);
@@ -301,7 +312,7 @@ int ProtectFile(LPTSTR lpFile, LPTSTR lpOutFile, DWORD dwOptions)
 		}
 
 		if(pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress != 0)
-			_tprintf(TEXT("Warning: File is digitally signed. Certificates needs to be remade after processing.\n"));
+			wprintf(L"Warning: File is digitally signed. Certificates needs to be remade after processing.\n");
 
 		// Clear image directories that are no longer needed after packing
 		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT].VirtualAddress = 0;
@@ -311,18 +322,18 @@ int ProtectFile(LPTSTR lpFile, LPTSTR lpOutFile, DWORD dwOptions)
 		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress = 0; 
 		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].Size = 0;
 
-		_tprintf(TEXT("Saving file...\n"));
+		wprintf(L"Saving file...\n");
 		if( pImg->SaveFile(lpOutFile) !=0 )
-			_tprintf(TEXT("Error: Failure in creating destination file.\n"));
+			wprintf(L"Error: Failure in creating destination file.\n");
 		else
 		{
-			_tprintf(_T("File successfully compressed: %s\n"), lpOutFile);
+			wprintf(L"File successfully compressed: %s\n", lpOutFile);
 			result = 0;
 		}
 	}
 	catch(...)
 	{
-		_tprintf(TEXT("Error: unexpected failure while packing.\n"));
+		wprintf(L"Error: unexpected failure while packing.\n");
 	}
 	if(lpStub != NULL)
 		delete[] lpStub;
