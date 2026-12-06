@@ -308,7 +308,7 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 		// The stub needs the preferred base to compute the relocation delta. It cannot read it from the
 		// header at runtime: Windows overwrites OptionalHeader.ImageBase with the actual load address.
 		goStubSet(STUB_SET_IMAGEBASE, pImg->NtHeader.OptionalHeader.ImageBase, 0, 0);
-		pImg->NtHeader.OptionalHeader.DllCharacteristics &= 0xFFBF; // Turn off IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE
+		pImg->NtHeader.OptionalHeader.DllCharacteristics &= ~IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
 		// Only advertise the image as relocatable when the original was: without original relocations the
 		// stub cannot fix the code, so a load at another base must fail cleanly instead of corrupting it.
 		if(pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress != 0)
@@ -388,6 +388,16 @@ int ProtectFile(LPWSTR lpFile, LPWSTR lpOutFile, DWORD dwOptions)
 
 		if(pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress != 0)
 			wprintf(L"Warning: File is digitally signed. Certificates needs to be remade after processing.\n");
+
+		// The load-config directory (security cookie, Control Flow Guard tables) is read by Windows before the
+		// stub runs, but it lies in a section that is now compressed: Windows would read LZMA bytes as its
+		// fields, and could write the cookie into the compressed data. Without it the C runtime makes its own
+		// cookie at start-up. Control Flow Guard needs those tables, so it is turned off as well.
+		if((pImg->NtHeader.OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_GUARD_CF) != 0)
+			wprintf(L"Note: Control Flow Guard is turned off in the packed file.\n");
+		pImg->NtHeader.OptionalHeader.DllCharacteristics &= ~IMAGE_DLLCHARACTERISTICS_GUARD_CF;
+		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress = 0;
+		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size = 0;
 
 		// Clear image directories that are no longer needed after packing
 		pImg->NtHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT].VirtualAddress = 0;
