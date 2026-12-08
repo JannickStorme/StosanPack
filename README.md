@@ -4,6 +4,11 @@ A plain **x64 executable compression packer** (UPX-style): it compresses a PE's
 sections and wraps them in a small loader stub that decompresses and runs the
 original program. No anti-debugging or anti-reverse-engineering: just compression.
 
+## About
+
+StosanPack is a hobby project. I wrote the original packer by hand, in C++ and FASM, a long time ago;
+it has now been revived and modernised with the help of [Claude Code](https://claude.com/claude-code).
+
 ## Parts
 
 | Path | What |
